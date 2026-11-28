@@ -1309,6 +1309,8 @@ mod tests {
     fn retained_and_rebuilt_aquifers_produce_identical_carver_output() {
         init_vanilla_registry();
         init_behaviors();
+        #[cfg(feature = "external-worldgen-data")]
+        steel_worldgen::data::install_for_tests();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()

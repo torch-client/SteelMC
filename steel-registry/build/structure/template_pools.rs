@@ -10,6 +10,10 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::EXTERNAL_STRUCTURES;
+
 // ── JSON structures ──
 
 #[derive(Deserialize, Debug)]
@@ -52,6 +56,8 @@ enum ProcessorsJson {
 struct ExtractedTemplate {
     size: [i32; 3],
     jigsaws: Vec<ExtractedJigsaw>,
+    /// SHA-256 of the file as stored (gzip-compressed).
+    digest: [u8; 32],
 }
 
 struct ExtractedJigsaw {
@@ -69,6 +75,8 @@ struct ExtractedJigsaw {
 fn extract_template(path: &str) -> Result<ExtractedTemplate, String> {
     let compressed =
         fs::read(path).map_err(|e| format!("Failed to read NBT template {path}: {e}"))?;
+    let mut digest = [0; 32];
+    digest.copy_from_slice(&Sha256::digest(&compressed));
     let mut decoder = flate2::read::GzDecoder::new(&compressed[..]);
     let mut data = Vec::new();
     decoder
@@ -155,6 +163,7 @@ fn extract_template(path: &str) -> Result<ExtractedTemplate, String> {
         return Ok(ExtractedTemplate {
             size,
             jigsaws: Vec::new(),
+            digest,
         });
     }
 
@@ -226,7 +235,11 @@ fn extract_template(path: &str) -> Result<ExtractedTemplate, String> {
             .then(a.pos[2].cmp(&b.pos[2]))
     });
 
-    Ok(ExtractedTemplate { size, jigsaws })
+    Ok(ExtractedTemplate {
+        size,
+        jigsaws,
+        digest,
+    })
 }
 
 // ── Code generation helpers ──
@@ -387,6 +400,7 @@ pub(crate) fn build() -> TokenStream {
 
     let mut template_tokens = TokenStream::new();
     let mut template_nbt_match_arms = TokenStream::new();
+    let mut template_file_tokens = TokenStream::new();
     for (name, tmpl) in &templates {
         let key = gen_identifier(&format!("minecraft:{name}"));
         let sx = tmpl.size[0];
@@ -434,13 +448,43 @@ pub(crate) fn build() -> TokenStream {
                 jigsaws: vec![#(#jigsaw_tokens),*],
             }),
         });
-        template_nbt_match_arms.extend(quote! {
-            #name => Some(include_bytes!(#include_path)),
-        });
+        if EXTERNAL_STRUCTURES {
+            let digest = &tmpl.digest;
+            template_file_tokens.extend(quote! {
+                (#name, [#(#digest),*]),
+            });
+        } else {
+            template_nbt_match_arms.extend(quote! {
+                #name => Some(include_bytes!(#include_path)),
+            });
+        }
     }
 
     let pool_count = pools.len();
     let template_count = templates.len();
+
+    let template_nbt = if EXTERNAL_STRUCTURES {
+        quote! {
+            /// Every vanilla structure template file: the template name (its path
+            /// below the datapack's `structure` folder, without `.nbt`) and the
+            /// SHA-256 of the file. Sorted by name. Read by `structure_data`.
+            pub const TEMPLATE_FILES: &[(&str, [u8; 32])] = &[#template_file_tokens];
+        }
+    } else {
+        quote! {
+            /// Returns the compressed NBT bytes for a vanilla structure template.
+            pub fn vanilla_template_nbt_bytes(key: &Identifier) -> Option<&'static [u8]> {
+                if key.namespace != Identifier::VANILLA_NAMESPACE {
+                    return None;
+                }
+
+                match key.path.as_ref() {
+                    #template_nbt_match_arms
+                    _ => None,
+                }
+            }
+        }
+    };
 
     quote! {
         use crate::template_pool::{
@@ -461,17 +505,7 @@ pub(crate) fn build() -> TokenStream {
             vec![#template_tokens]
         }
 
-        /// Returns the compressed NBT bytes for a vanilla structure template.
-        pub fn vanilla_template_nbt_bytes(key: &Identifier) -> Option<&'static [u8]> {
-            if key.namespace != Identifier::VANILLA_NAMESPACE {
-                return None;
-            }
-
-            match key.path.as_ref() {
-                #template_nbt_match_arms
-                _ => None,
-            }
-        }
+        #template_nbt
 
         /// Number of template pools.
         pub const POOL_COUNT: usize = #pool_count;

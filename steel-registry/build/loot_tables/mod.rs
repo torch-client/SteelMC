@@ -498,9 +498,11 @@ pub(crate) fn build() -> TokenStream {
             Err(_) => return,
         };
 
-        for entry in entries.flatten() {
-            let path = entry.path();
+        // Sorted, so the generated order does not depend on the filesystem.
+        let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
 
+        for path in paths {
             if path.is_dir() {
                 read_loot_tables(&path, base_dir, tables);
             } else if path.extension().and_then(|s| s.to_str()) == Some("json") {

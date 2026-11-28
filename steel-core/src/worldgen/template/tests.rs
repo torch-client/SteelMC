@@ -7,6 +7,8 @@ use steel_registry::vanilla_entities;
 
 fn test_registry() -> Registry {
     init_vanilla_registry();
+    #[cfg(feature = "external-structure-data")]
+    steel_registry::structure_data::install_for_tests();
     Registry::new_vanilla()
 }
 

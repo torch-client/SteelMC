@@ -2,12 +2,11 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::string::String;
 use std::sync::Arc;
-use std::{fs, path::PathBuf};
 
 use super::surface_rules::{SurfaceRuleJson, generate_surface_rule_function};
+use crate::data::Datapack;
 
 /// Parsed density function from datapack JSON.
 ///
@@ -273,67 +272,26 @@ struct NoiseSettingsJson {
 
 // ── Datapack file reading ───────────────────────────────────────────────────
 
-const DATAPACK_BASE: &str = "../steel-utils/build_assets/builtin_datapacks/minecraft/worldgen";
-
-/// Recursively collect all .json files under a directory.
-fn collect_json_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                files.extend(collect_json_files(&path));
-            } else if path.extension().is_some_and(|ext| ext == "json") {
-                files.push(path);
-            }
-        }
-    }
-    files
-}
-
-/// Convert a `density_function` file path to a registry ID.
-///
-/// e.g. `.../density_function/overworld/continents.json` -> `minecraft:overworld/continents`
-fn path_to_id(path: &Path, base_dir: &Path) -> String {
-    let relative = path
-        .strip_prefix(base_dir)
-        .expect("density function path should be under the density function directory");
-    let without_ext = relative.with_extension("");
-    // Convert OS path separators to forward slashes
-    let id_path = without_ext
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join("/");
-    format!("minecraft:{id_path}")
-}
-
 /// Read all density function files from the datapack into a registry.
-fn read_density_function_registry() -> BTreeMap<String, DensityFunctionJson> {
-    let df_dir = format!("{DATAPACK_BASE}/density_function");
-    let df_path = Path::new(&df_dir);
-    let mut registry = BTreeMap::new();
-
-    for file in collect_json_files(df_path) {
-        println!("cargo:rerun-if-changed={}", file.display());
-        let content = fs::read_to_string(&file)
-            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", file.display()));
-        let df: DensityFunctionJson = serde_json::from_str(&content)
-            .unwrap_or_else(|e| panic!("Failed to parse {}: {e}", file.display()));
-        let id = path_to_id(&file, df_path);
-        registry.insert(id, df);
-    }
-
-    registry
+///
+/// e.g. `density_function/overworld/continents.json` -> `minecraft:overworld/continents`
+fn read_density_function_registry(datapack: &Datapack) -> BTreeMap<String, DensityFunctionJson> {
+    datapack
+        .under("density_function")
+        .map(|(name, content)| {
+            let df: DensityFunctionJson = serde_json::from_str(content).unwrap_or_else(|e| {
+                panic!("Failed to parse density_function/{name}.json: {e}")
+            });
+            (format!("minecraft:{name}"), df)
+        })
+        .collect()
 }
 
 /// Read noise settings for a dimension from the datapack.
-fn read_noise_settings(dimension: &str) -> NoiseSettingsJson {
-    let path = format!("{DATAPACK_BASE}/noise_settings/{dimension}.json");
-    println!("cargo:rerun-if-changed={path}");
-    let content =
-        fs::read_to_string(&path).unwrap_or_else(|e| panic!("Failed to read {path}: {e}"));
-    serde_json::from_str(&content).unwrap_or_else(|e| panic!("Failed to parse {path}: {e}"))
+fn read_noise_settings(datapack: &Datapack, dimension: &str) -> NoiseSettingsJson {
+    let path = format!("noise_settings/{dimension}.json");
+    serde_json::from_str(datapack.get(&path))
+        .unwrap_or_else(|e| panic!("Failed to parse {path}: {e}"))
 }
 
 // ── JSON → DensityFunction conversion ───────────────────────────────────────
@@ -682,11 +640,12 @@ fn router_to_entries(router: &NoiseRouterJson) -> BTreeMap<String, DensityFuncti
 
 /// Transpile density functions for a single dimension.
 fn transpile_dimension(
+    datapack: &Datapack,
     dimension: &str,
     prefix: &str,
     registry: &BTreeMap<String, DensityFunction>,
 ) -> TokenStream {
-    let settings = read_noise_settings(dimension);
+    let settings = read_noise_settings(datapack, dimension);
     let router_entries = router_to_entries(&settings.noise_router);
 
     let cell_width = settings.noise.size_horizontal * 4;
@@ -706,8 +665,8 @@ fn transpile_dimension(
     clippy::too_many_lines,
     reason = "generated noise settings include all trait glue in one quoted block"
 )]
-fn generate_noise_settings(dimension: &str, prefix: &str) -> TokenStream {
-    let mut settings = read_noise_settings(dimension);
+fn generate_noise_settings(datapack: &Datapack, dimension: &str, prefix: &str) -> TokenStream {
+    let mut settings = read_noise_settings(datapack, dimension);
 
     let settings_struct = Ident::new(&format!("{prefix}NoiseSettings"), Span::call_site());
     let noises_struct = Ident::new(&format!("{prefix}Noises"), Span::call_site());
@@ -733,7 +692,12 @@ fn generate_noise_settings(dimension: &str, prefix: &str) -> TokenStream {
             uses_preliminary_surface,
             uses_surface_secondary,
             uses_steep,
-        ) = generate_surface_rule_function(&rule, settings.noise.min_y, settings.noise.height);
+        ) = generate_surface_rule_function(
+            &rule,
+            settings.noise.min_y,
+            settings.noise.height,
+            settings_struct.clone(),
+        );
         let noise_id_literals: Vec<_> = noise_ids.iter().map(String::as_str).collect();
         let gradient_id_literals: Vec<_> = gradient_ids.iter().map(String::as_str).collect();
         let block_state_idents: Vec<_> = block_state_names
@@ -1083,8 +1047,8 @@ pub(crate) struct DensityFunctionFiles {
 }
 
 /// Generate density function code for all dimensions, split into one file per dimension.
-pub(crate) fn build() -> DensityFunctionFiles {
-    let registry_json = read_density_function_registry();
+pub(crate) fn build(datapack: &Datapack) -> DensityFunctionFiles {
+    let registry_json = read_density_function_registry(datapack);
 
     // Convert JSON registry to DensityFunction values (shared across dimensions)
     let registry: BTreeMap<String, DensityFunction> = registry_json
@@ -1092,12 +1056,12 @@ pub(crate) fn build() -> DensityFunctionFiles {
         .map(|(id, json)| (id.clone(), json_to_df(json)))
         .collect();
 
-    let overworld_df = transpile_dimension("overworld", "Overworld", &registry);
-    let overworld_settings = generate_noise_settings("overworld", "Overworld");
-    let nether_df = transpile_dimension("nether", "Nether", &registry);
-    let nether_settings = generate_noise_settings("nether", "Nether");
-    let end_df = transpile_dimension("end", "End", &registry);
-    let end_settings = generate_noise_settings("end", "End");
+    let overworld_df = transpile_dimension(datapack, "overworld", "Overworld", &registry);
+    let overworld_settings = generate_noise_settings(datapack, "overworld", "Overworld");
+    let nether_df = transpile_dimension(datapack, "nether", "Nether", &registry);
+    let nether_settings = generate_noise_settings(datapack, "nether", "Nether");
+    let end_df = transpile_dimension(datapack, "end", "End", &registry);
+    let end_settings = generate_noise_settings(datapack, "end", "End");
 
     // Note: the transpiler already emits `use` imports in #overworld_df / #nether_df / #end_df.
     let overworld = quote! {

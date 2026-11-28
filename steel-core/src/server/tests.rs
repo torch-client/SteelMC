@@ -2,6 +2,8 @@ use glam::DVec3;
 use simdnbt::owned::{NbtCompound, NbtTag};
 use std::sync::atomic::AtomicI32;
 use std::thread;
+#[cfg(feature = "mojang-services")]
+use std::time::Instant;
 use std::{
     env::temp_dir,
     io::Cursor,
@@ -11,7 +13,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use steel_protocol::packet_traits::{CompressionInfo, EncodedPacket};
 use steel_protocol::packets::common::{
@@ -34,11 +36,12 @@ use steel_utils::{codec::VarInt, serial::ReadFrom, text::DisplayResolutor};
 use text_components::TextComponent;
 use tokio::{
     fs,
-    net::TcpListener,
     runtime::{Builder, Runtime},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::sleep,
 };
+#[cfg(feature = "mojang-services")]
+use tokio::{net::TcpListener, time::timeout};
 use uuid::Uuid;
 
 use crate::behavior::init_behaviors;
@@ -74,15 +77,20 @@ use super::known_players::{
     KnownPlayerSaveStep, UncachedPlayerTarget, classify_uncached_player_target, direct_uuid_profile,
 };
 use super::player_admission::{PendingPlayerJoin, PlayerAdmissionState};
+#[cfg(feature = "mojang-services")]
 use super::service_keys::CONNECT_TIMEOUT as SERVICE_KEY_CONNECT_TIMEOUT;
+#[cfg(feature = "encryption")]
+use super::KeyStore;
+#[cfg(feature = "secure-chat")]
+use super::ServiceKeyStore;
 use super::{
     AsyncMutex, CancellationToken, ChunkSender, CommandRegistry, CommandRequest,
     CommandRequestQueue, DomainCommandStorage, DomainPlayerData, DomainPlayerState,
-    DomainScoreboards, EnderPearlRestoreJob, FxHashMap, KeyStore, KnownPlayerCacheState,
-    KnownPlayers, Notify, PacketProcessor, PersistentEnderPearl, PersistentEntity,
-    PersistentPlayerData, PersistentRootVehicle, PlayerDataStorage, PlayerDisconnectQueue,
-    PlayerJoinQueue, PlayerMap, PreparedSpawn, RegistryCache, RootVehicleRestoreJob, Server,
-    ServerJobQueue, ServiceKeyStore, SyncMutex, SyncRwLock, TabListTickStats, TickRateManager,
+    DomainScoreboards, EnderPearlRestoreJob, FxHashMap, KnownPlayerCacheState, KnownPlayers,
+    Notify, PacketProcessor, PersistentEnderPearl, PersistentEntity, PersistentPlayerData,
+    PersistentRootVehicle, PlayerDataStorage, PlayerDisconnectQueue, PlayerJoinQueue, PlayerMap,
+    PreparedSpawn, RegistryCache, RootVehicleRestoreJob, Server, ServerJobQueue, SyncMutex,
+    SyncRwLock, TabListTickStats, TickRateManager,
     UnpreparedDomainPlayerData, UnpreparedDomainPlayerState, WorldMap,
     can_entity_return_from_end_to_overworld, cap_positive_thread_count,
     create_registered_dispatcher, is_allowed_to_enter_portal_target, is_end_return_transition,
@@ -275,6 +283,7 @@ async fn test_server_with_worlds_and_config(
         config,
         permission_groups,
         cancel_token: CancellationToken::new(),
+        #[cfg(feature = "encryption")]
         key_store: KeyStore::create(),
         registry_cache,
         worlds,
@@ -301,14 +310,20 @@ async fn test_server_with_worlds_and_config(
         player_permission_updates: AsyncMutex::new(()),
         known_players: SyncMutex::new(KnownPlayerCacheState::new(KnownPlayers::new())),
         known_player_save_idle: Notify::new(),
+        #[cfg(feature = "mojang-services")]
         profile_lookup_client: reqwest::Client::new(),
+        #[cfg(feature = "mojang-services")]
         service_keys: Arc::new(
             ServiceKeyStore::new(None).expect("test services key store should initialize"),
         ),
+        #[cfg(all(feature = "secure-chat", not(feature = "mojang-services")))]
+        service_keys: Arc::new(ServiceKeyStore::empty()),
         pending_player_joins: PlayerJoinQueue::new(),
         pending_player_disconnects: PlayerDisconnectQueue::new(),
         pending_world_changes: SyncMutex::new(Vec::new()),
         pending_domain_switches: SyncMutex::new(Vec::new()),
+        autosave_writes: Arc::new(AsyncMutex::new(())),
+        save_requested: std::sync::atomic::AtomicBool::new(false),
         player_idle_timeout: AtomicI32::new(0),
     }))
 }
@@ -4095,6 +4110,7 @@ fn a_second_server_bootstraps_in_the_same_process() {
 }
 
 #[test]
+#[cfg(feature = "mojang-services")]
 fn offline_startup_does_not_wait_for_the_services_key_fetch() {
     with_server_runtime(|runtime| {
         runtime.block_on(async {
@@ -4120,6 +4136,7 @@ fn offline_startup_does_not_wait_for_the_services_key_fetch() {
 /// reads the keys with no online-mode gate, as vanilla does, so an offline server that
 /// never fetched them would drop every chat session a player sends.
 #[test]
+#[cfg(feature = "mojang-services")]
 fn offline_startup_still_requests_the_services_keys() {
     with_server_runtime(|runtime| {
         runtime.block_on(async {

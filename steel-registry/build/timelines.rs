@@ -5,6 +5,7 @@
 
 use std::fs;
 
+use crate::generator_functions::sorted_dir_entries;
 use heck::ToShoutySnakeCase;
 use proc_macro2::{Ident, Literal, Span, TokenStream};
 use quote::quote;
@@ -148,9 +149,7 @@ pub(crate) fn build() -> TokenStream {
     let mut timelines: Vec<(String, TimelineJson)> = Vec::new();
 
     // Read all timeline JSON files
-    for entry in fs::read_dir(timeline_dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
+    for path in sorted_dir_entries(timeline_dir) {
 
         if path.extension().and_then(|s| s.to_str()) == Some("json") {
             let timeline_name = path.file_stem().unwrap().to_str().unwrap().to_string();

@@ -27,7 +27,6 @@ use steel_registry::template_pool::Projection;
 use steel_registry::vanilla_block_tags::BlockTag;
 use steel_registry::{
     Registry, RegistryExt, TaggedRegistryExt, vanilla_block_entity_types, vanilla_blocks,
-    vanilla_template_pools,
 };
 use steel_utils::random::legacy_random::LegacyRandom;
 use steel_utils::random::worldgen_random::WorldgenRandom;

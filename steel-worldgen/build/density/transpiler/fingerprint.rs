@@ -10,6 +10,7 @@ use std::mem;
 
 use rustc_hash::{FxHashMap, FxHasher};
 
+use crate::data;
 use crate::density::DensityFunction;
 
 /// Recursively collect `Noise` nodes with `y_scale == 0.0` in a density
@@ -119,25 +120,25 @@ pub(super) fn fingerprint(df: &DensityFunction) -> u64 {
 pub(super) fn hash_df(df: &DensityFunction, h: &mut impl Hasher) {
     mem::discriminant(df).hash(h);
     match df {
-        DensityFunction::Constant(c) => c.value.to_bits().hash(h),
+        DensityFunction::Constant(c) => data::hash_f64(c.value, h),
         DensityFunction::Reference(r) => r.id.hash(h),
         DensityFunction::YClampedGradient(g) => {
-            g.from_y.hash(h);
-            g.to_y.hash(h);
-            g.from_value.to_bits().hash(h);
-            g.to_value.to_bits().hash(h);
+            data::hash_i32(g.from_y, h);
+            data::hash_i32(g.to_y, h);
+            data::hash_f64(g.from_value, h);
+            data::hash_f64(g.to_value, h);
         }
         DensityFunction::Noise(n) => {
             n.noise_id.hash(h);
-            n.xz_scale.to_bits().hash(h);
-            n.y_scale.to_bits().hash(h);
+            data::hash_f64(n.xz_scale, h);
+            data::hash_f64(n.y_scale, h);
         }
         DensityFunction::ShiftedNoise(sn) => {
             hash_df(&sn.shift_x, h);
             hash_df(&sn.shift_y, h);
             hash_df(&sn.shift_z, h);
-            sn.xz_scale.to_bits().hash(h);
-            sn.y_scale.to_bits().hash(h);
+            data::hash_f64(sn.xz_scale, h);
+            data::hash_f64(sn.y_scale, h);
             sn.noise_id.hash(h);
         }
         DensityFunction::ShiftA(s) => s.noise_id.hash(h),
@@ -153,13 +154,13 @@ pub(super) fn hash_df(df: &DensityFunction, h: &mut impl Hasher) {
             hash_df(&m.input, h);
         }
         DensityFunction::Clamp(c) => {
-            c.min.to_bits().hash(h);
-            c.max.to_bits().hash(h);
+            data::hash_f64(c.min, h);
+            data::hash_f64(c.max, h);
             hash_df(&c.input, h);
         }
         DensityFunction::RangeChoice(rc) => {
-            rc.min_inclusive.to_bits().hash(h);
-            rc.max_exclusive.to_bits().hash(h);
+            data::hash_f64(rc.min_inclusive, h);
+            data::hash_f64(rc.max_exclusive, h);
             hash_df(&rc.input, h);
             hash_df(&rc.when_in_range, h);
             hash_df(&rc.when_out_of_range, h);
@@ -167,7 +168,7 @@ pub(super) fn hash_df(df: &DensityFunction, h: &mut impl Hasher) {
         DensityFunction::IntervalSelect(interval) => {
             hash_df(&interval.input, h);
             for threshold in &interval.thresholds {
-                threshold.to_bits().hash(h);
+                data::hash_f64(*threshold, h);
             }
             for function in &interval.functions {
                 hash_df(function, h);

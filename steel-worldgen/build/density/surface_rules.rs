@@ -9,6 +9,8 @@ use quote::quote;
 use serde::Deserialize;
 use std::{mem, slice};
 
+use crate::data;
+
 // ── JSON types ──────────────────────────────────────────────────────────────
 
 /// Surface rule source (top-level rule node).
@@ -149,10 +151,15 @@ pub struct SurfaceRuleTranspiler {
     min_y: i32,
     /// Height for this dimension.
     height: i32,
+    /// `{Prefix}NoiseSettings`, whose `MIN_Y` and `HEIGHT` resolve anchors
+    /// when datapack numbers are external.
+    settings: Ident,
+    /// Where generated code reads datapack numbers when they are external.
+    slots: TokenStream,
 }
 
 impl SurfaceRuleTranspiler {
-    pub const fn new(min_y: i32, height: i32, uses_preliminary_surface: bool) -> Self {
+    pub fn new(min_y: i32, height: i32, settings: Ident, uses_preliminary_surface: bool) -> Self {
         Self {
             noise_ids: Vec::new(),
             gradient_ids: Vec::new(),
@@ -163,6 +170,8 @@ impl SurfaceRuleTranspiler {
             uses_steep: false,
             min_y,
             height,
+            settings,
+            slots: quote! { __slots },
         }
     }
 
@@ -229,9 +238,10 @@ impl SurfaceRuleTranspiler {
                     quote! { ctx.stone_depth_below }
                 };
 
+                let offset = data::i32_lit(&self.slots, *offset);
                 if *secondary_depth_range > 0 {
                     self.uses_surface_secondary = true;
-                    let range = *secondary_depth_range;
+                    let range = data::i32_lit(&self.slots, *secondary_depth_range);
                     if *add_surface_depth {
                         quote! {
                             {
@@ -302,8 +312,8 @@ impl SurfaceRuleTranspiler {
                         self.noise_ids.push(noise_key);
                         idx
                     };
-                let min_f = *min_threshold;
-                let max_f = *max_threshold;
+                let min_f = data::f64_suffixed(&self.slots, *min_threshold);
+                let max_f = data::f64_suffixed(&self.slots, *max_threshold);
                 let sample = if *is_3d {
                     quote! { ctx.condition_noise_3d(#noise_index) }
                 } else {
@@ -341,7 +351,7 @@ impl SurfaceRuleTranspiler {
                 // Vanilla: blockY + (addStoneDepth ? stoneDepthAbove : 0)
                 //            >= anchor + surfaceDepth * multiplier
                 let anchor_y = self.resolve_anchor(anchor);
-                let mul = *surface_depth_multiplier;
+                let mul = data::i32_lit(&self.slots, *surface_depth_multiplier);
                 if *add_stone_depth {
                     quote! {
                         ctx.block_y + ctx.stone_depth_above >= #anchor_y + ctx.surface_depth * #mul
@@ -360,7 +370,8 @@ impl SurfaceRuleTranspiler {
                 // Vanilla: waterHeight == MIN_VALUE
                 //   || blockY + (addStoneDepth ? stoneDepthAbove : 0)
                 //        >= waterHeight + offset + surfaceDepth * multiplier
-                let mul = *surface_depth_multiplier;
+                let offset = data::i32_lit(&self.slots, *offset);
+                let mul = data::i32_lit(&self.slots, *surface_depth_multiplier);
                 if *add_stone_depth {
                     quote! {
                         ctx.water_height == i32::MIN
@@ -391,13 +402,29 @@ impl SurfaceRuleTranspiler {
         }
     }
 
-    /// Resolve a vertical anchor to a constant Y value.
-    fn resolve_anchor(&self, anchor: &VerticalAnchorJson) -> i32 {
-        match anchor {
+    /// Resolve a vertical anchor to a Y value: a constant, or with external
+    /// datapack numbers the slot plus the dimension constants.
+    fn resolve_anchor(&self, anchor: &VerticalAnchorJson) -> TokenStream {
+        if data::active() {
+            let settings = &self.settings;
+            return match anchor {
+                VerticalAnchorJson::Absolute { absolute } => data::i32_lit(&self.slots, *absolute),
+                VerticalAnchorJson::AboveBottom { above_bottom } => {
+                    let above_bottom = data::i32_lit(&self.slots, *above_bottom);
+                    quote! { (#settings::MIN_Y + #above_bottom) }
+                }
+                VerticalAnchorJson::BelowTop { below_top } => {
+                    let below_top = data::i32_lit(&self.slots, *below_top);
+                    quote! { (#settings::HEIGHT - 1 + #settings::MIN_Y - #below_top) }
+                }
+            };
+        }
+        let y = match anchor {
             VerticalAnchorJson::Absolute { absolute } => *absolute,
             VerticalAnchorJson::AboveBottom { above_bottom } => self.min_y + above_bottom,
             VerticalAnchorJson::BelowTop { below_top } => self.height - 1 + self.min_y - below_top,
-        }
+        };
+        quote! { #y }
     }
 }
 
@@ -447,10 +474,18 @@ pub fn generate_surface_rule_function(
     rule: &SurfaceRuleJson,
     min_y: i32,
     height: i32,
+    settings: Ident,
 ) -> SurfaceRuleFunctionArtifacts {
     let uses_preliminary_surface = rule_uses_preliminary_surface(rule);
-    let mut transpiler = SurfaceRuleTranspiler::new(min_y, height, uses_preliminary_surface);
-    let body = transpiler.transpile_rule(rule);
+    let mut transpiler =
+        SurfaceRuleTranspiler::new(min_y, height, settings, uses_preliminary_surface);
+    let mut body = transpiler.transpile_rule(rule);
+    if data::active() {
+        body = quote! {
+            let __slots = steel_worldgen::data::slots();
+            #body
+        };
+    }
     let noise_ids = mem::take(&mut transpiler.noise_ids);
     let gradient_ids = mem::take(&mut transpiler.gradient_ids);
     let block_state_names = mem::take(&mut transpiler.block_state_names);

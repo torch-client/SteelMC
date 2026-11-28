@@ -29,10 +29,10 @@ uuid.workspace = true
 log.workspace = true
 
 # Networking
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 
 # Cryptography
-rsa.workspace = true
+rsa = { workspace = true, optional = true }
 sha1.workspace = true
 sha2.workspace = true
 rand.workspace = true
@@ -43,6 +43,16 @@ thiserror.workspace = true
 
 # Texts components
 text_components.workspace = true
+
+[features]
+default = ["mojang-auth", "encryption", "fetch-server-jar"]
+# Online mode authentication against the session server. Without it a login
+# to a server configured for online mode is refused.
+mojang-auth = ["dep:reqwest", "encryption", "steel-core/mojang-services"]
+# The encryption request and response of the login handshake. Without it only
+# the plain offline login is compiled.
+encryption = ["dep:rsa", "steel-core/encryption"]
+fetch-server-jar = ["steel-core/fetch-server-jar"]
 
 [lints]
 workspace = true

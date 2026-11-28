@@ -1,20 +1,39 @@
-use std::{sync::Arc, time::Duration};
+//! Mojang services public keys, used by signed chat. Without the `mojang-services`
+//! feature the store stays empty and chat takes its missing-keys path.
+
+use std::sync::Arc;
+#[cfg(feature = "mojang-services")]
+use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
+#[cfg(feature = "mojang-services")]
 use base64::{Engine as _, prelude::BASE64_STANDARD};
+#[cfg(feature = "mojang-services")]
 use serde::Deserialize;
-use steel_crypto::{CryptError, public_key_from_bytes, signature::ProfileKeyValidator};
+use steel_crypto::signature::ProfileKeyValidator;
+#[cfg(feature = "mojang-services")]
+use steel_crypto::{CryptError, public_key_from_bytes};
+#[cfg(feature = "mojang-services")]
 use thiserror::Error;
+#[cfg(feature = "mojang-services")]
 use tokio::{sync::oneshot, time::sleep};
+#[cfg(feature = "mojang-services")]
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "mojang-services")]
 const DEFAULT_SERVICES_SERVER: &str = "https://api.minecraftservices.com/publickeys";
+#[cfg(feature = "mojang-services")]
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(feature = "mojang-services")]
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(feature = "mojang-services")]
 const DAILY_REFRESH_INTERVAL: Duration = Duration::from_hours(24);
+#[cfg(feature = "mojang-services")]
 const BASE_FAILURE_INTERVAL: Duration = Duration::from_mins(5);
+#[cfg(feature = "mojang-services")]
 const MAX_BACKOFF_EXPONENT: u32 = 6;
 
+#[cfg(feature = "mojang-services")]
 #[derive(Debug, Error)]
 pub(super) enum ServiceKeyError {
     #[error("invalid services key endpoint '{endpoint}': {reason}")]
@@ -29,6 +48,7 @@ pub(super) enum ServiceKeyError {
     PublicKey(#[from] CryptError),
 }
 
+#[cfg(feature = "mojang-services")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ServiceKeyResponse {
@@ -36,6 +56,7 @@ struct ServiceKeyResponse {
     player_certificate_keys: Option<Vec<ServiceKeyData>>,
 }
 
+#[cfg(feature = "mojang-services")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ServiceKeyData {
@@ -44,12 +65,23 @@ struct ServiceKeyData {
 
 /// Cached Mojang service keys used to validate player-key certificates.
 pub(super) struct ServiceKeyStore {
+    #[cfg(feature = "mojang-services")]
     client: reqwest::Client,
+    #[cfg(feature = "mojang-services")]
     endpoint: reqwest::Url,
     profile_key_validator: ArcSwapOption<ProfileKeyValidator>,
 }
 
 impl ServiceKeyStore {
+    /// Creates a store that never fetches, so no validator is ever available.
+    #[cfg(not(feature = "mojang-services"))]
+    pub(super) fn empty() -> Self {
+        Self {
+            profile_key_validator: ArcSwapOption::empty(),
+        }
+    }
+
+    #[cfg(feature = "mojang-services")]
     pub(super) fn new(endpoint: Option<&str>) -> Result<Self, ServiceKeyError> {
         let endpoint = endpoint.unwrap_or(DEFAULT_SERVICES_SERVER);
         let parsed_endpoint =
@@ -81,6 +113,7 @@ impl ServiceKeyStore {
     }
 
     /// Starts the initial fetch and returns a signal completed after its first attempt.
+    #[cfg(feature = "mojang-services")]
     pub(super) fn start(
         self: &Arc<Self>,
         cancel_token: CancellationToken,
@@ -126,6 +159,7 @@ impl ServiceKeyStore {
         ready_rx
     }
 
+    #[cfg(feature = "mojang-services")]
     async fn refresh(&self) -> Result<(), ServiceKeyError> {
         let response = self
             .client
@@ -141,6 +175,7 @@ impl ServiceKeyStore {
     }
 }
 
+#[cfg(feature = "mojang-services")]
 fn profile_key_validator(
     response: ServiceKeyResponse,
 ) -> Result<Option<ProfileKeyValidator>, ServiceKeyError> {
@@ -150,6 +185,7 @@ fn profile_key_validator(
     Ok(ProfileKeyValidator::new(keys))
 }
 
+#[cfg(feature = "mojang-services")]
 fn parse_keys(
     keys: Option<Vec<ServiceKeyData>>,
 ) -> Result<Vec<rsa::RsaPublicKey>, ServiceKeyError> {
@@ -162,12 +198,13 @@ fn parse_keys(
         .collect()
 }
 
+#[cfg(feature = "mojang-services")]
 fn failure_delay(failure_count: u32) -> Duration {
     let exponent = failure_count.min(MAX_BACKOFF_EXPONENT);
     BASE_FAILURE_INTERVAL.saturating_mul(1 << exponent)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mojang-services"))]
 mod tests {
     use base64::{Engine as _, prelude::BASE64_STANDARD};
     use steel_crypto::{generate_key_pair, public_key_to_bytes};

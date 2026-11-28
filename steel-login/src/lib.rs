@@ -13,7 +13,9 @@ mod pre_play_state;
 mod tcp_client;
 
 // Authentication
-pub use authentication::{AuthError, TextureError, mojang_authenticate, signed_bytes_be_to_hex};
+pub use authentication::{AuthError, TextureError, signed_bytes_be_to_hex};
+#[cfg(feature = "mojang-auth")]
+pub use authentication::mojang_authenticate;
 
 // Type re-exports from steel-core
 pub use steel_core::player::{

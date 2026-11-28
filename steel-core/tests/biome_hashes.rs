@@ -31,6 +31,9 @@ struct DimensionHashes {
 }
 
 fn load_expected_hashes() -> BiomeHashesJson {
+    #[cfg(feature = "external-worldgen-data")]
+    steel_worldgen::data::install_for_tests();
+
     let json_str = include_str!("../test_assets/biome_hashes.json");
     serde_json::from_str(json_str).expect("Failed to parse biome_hashes.json")
 }

@@ -8,9 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rustc_hash::FxHashMap;
 
-use proc_macro2::{Ident, TokenStream};
-use quote::format_ident;
+use proc_macro2::{Ident, Literal, TokenStream};
+use quote::{format_ident, quote};
 
+use super::bounds::{Bound, Sym};
+use crate::data;
 use crate::density::BlendedNoise as BlendedNoiseConfig;
 // ── Internal types ──────────────────────────────────────────────────────────
 
@@ -73,6 +75,12 @@ pub(super) struct TranspileContext {
     /// caching them in the column cache avoids ~48 redundant evaluations per
     /// column. Keyed by structural hash, value is `(index, noise_id, xz_scale)`.
     pub(super) inline_flat_noises: BTreeMap<u64, (usize, String, f64)>,
+    /// With external datapack numbers: expressions over `slots` for values
+    /// derived from them (static bounds), computed once in `create` and read
+    /// as `noises.derived[i]`.
+    pub(super) derived: Vec<TokenStream>,
+    /// Index into `derived` by expression text, so equal expressions share one.
+    pub(super) derived_index: FxHashMap<String, usize>,
 }
 
 impl TranspileContext {
@@ -99,6 +107,43 @@ impl TranspileContext {
             cse_bindings_simd: FxHashMap::default(),
             cse_counter: 0,
             inline_flat_noises: BTreeMap::new(),
+            derived: Vec::new(),
+            derived_index: FxHashMap::default(),
         }
+    }
+
+    /// An `f64` datapack value as used inside density functions.
+    pub(super) fn f64_lit(&self, value: f64) -> TokenStream {
+        data::f64_lit(&quote! { noises.slots }, value)
+    }
+
+    /// An `f32` datapack value as used inside density functions.
+    pub(super) fn f32_lit(&self, value: f32) -> TokenStream {
+        data::f32_lit(&quote! { noises.slots }, value)
+    }
+
+    /// An `i32` datapack value used as `f64` inside density functions.
+    pub(super) fn i32_as_f64(&self, value: i32) -> TokenStream {
+        data::i32_as_f64(&quote! { noises.slots }, value)
+    }
+
+    /// A static bound as used inside density functions: a literal when it
+    /// holds no datapack number, otherwise a slot or a `derived` entry.
+    pub(super) fn bound_lit(&mut self, bound: &Sym) -> TokenStream {
+        if !data::active() || !bound.has_data() {
+            let lit = Literal::f64_unsuffixed(bound.value());
+            return quote! { #lit };
+        }
+        if bound.is_atom() {
+            return bound.render(&quote! { noises.slots });
+        }
+        let expr = bound.render(&quote! { slots });
+        let next = self.derived.len();
+        let index = *self.derived_index.entry(expr.to_string()).or_insert(next);
+        if index == next {
+            self.derived.push(expr);
+        }
+        let index = Literal::usize_unsuffixed(index);
+        quote! { noises.derived[#index] }
     }
 }

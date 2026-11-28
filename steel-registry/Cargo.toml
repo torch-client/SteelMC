@@ -33,6 +33,9 @@ text_components.workspace = true
 simdnbt.workspace = true
 tracing.workspace = true
 
+# Digests of the structure template files (`external-structure-data`)
+sha2.workspace = true
+
 [build-dependencies]
 # Internal crates
 steel-utils.workspace = true
@@ -58,9 +61,19 @@ heck.workspace = true
 simdnbt.workspace = true
 flate2.workspace = true
 
+# Digests of the structure template files (`external-structure-data`)
+sha2.workspace = true
+
 [features]
+default = ["fetch-server-jar"]
 fmt = []
 minecraft-src = []
+fetch-server-jar = ["steel-utils/fetch-server-jar"]
+# The vanilla structure template files are not embedded. The sizes and jigsaw
+# blocks taken from them stay compiled in; the files themselves are read at
+# runtime from a folder the embedder passes to `steel_registry::structure_data::install`.
+# steel-core reads the templates, so enable this through its feature of the same name.
+external-structure-data = []
 
 [lints]
 workspace = true

@@ -35,6 +35,9 @@ quote.workspace = true
 # Data structures
 rustc-hash.workspace = true
 
+# Digests of the worldgen files (`external-worldgen-data`)
+sha2.workspace = true
+
 [dev-dependencies]
 steel-registry.workspace = true
 criterion.workspace = true
@@ -47,4 +50,10 @@ harness = false
 workspace = true
 
 [features]
+default = ["fetch-server-jar"]
 fmt = []
+fetch-server-jar = ["steel-utils/fetch-server-jar", "steel-registry/fetch-server-jar"]
+# Generated worldgen code keeps its structure but holds none of the numbers
+# from the worldgen datapack JSON. They are read at runtime from a folder the
+# embedder passes to `steel_worldgen::data::install`.
+external-worldgen-data = []

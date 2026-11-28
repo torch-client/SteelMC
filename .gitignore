@@ -1,10 +1,17 @@
 # Build/Generated
 /target
-/steel-registry/src/generated
-/steel-utils/src/generated
+# The generated source in steel-utils/src/generated, steel-registry/src/generated,
+# steel-registry/src/generated_external and steel-worldgen/src/generated_external
+# is tracked, so the repository builds without the server jar when
+# `external-worldgen-data` and `external-structure-data` are on. Not tracked:
+# the template pools without `external-structure-data`, which embed the
+# structure files; steel-worldgen's output without `external-worldgen-data`;
+# steel-core's output, which is generated from tracked files only.
+/steel-registry/src/generated/vanilla_template_pools.rs
 /steel-core/src/behavior/generated
 /steel-core/src/entity/generated
 /steel-worldgen/src/generated
+# Unpacked from the server jar
 /steel-utils/build_assets/builtin_datapacks
 /steel-utils/build_assets/.asset-extract.lock
 /steel-utils/build_assets/en_us.json

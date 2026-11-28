@@ -5,6 +5,23 @@ use super::{
 use crate::chunk_saver::PreparedChunkSave;
 use tokio::sync::oneshot;
 
+/// What `take_held_chunk_save` found for one chunk.
+enum HeldChunkSave {
+    /// A snapshot to write.
+    Prepared(PreparedChunkSave),
+    /// Nothing changed since the last save.
+    Clean,
+    /// The chunk is not persisted yet, or could not be snapshotted now.
+    Skipped,
+}
+
+/// One chunk snapshot taken by `ChunkMap::prepare_autosave`.
+pub(crate) struct ChunkAutosave {
+    holder: Arc<ChunkHolder>,
+    dependency: ChunkSaveDependency,
+    prepared: PreparedChunkSave,
+}
+
 impl ChunkMap {
     async fn prepare_chunk_save_on_pool(
         self: &Arc<Self>,
@@ -213,6 +230,121 @@ impl ChunkMap {
         }
     }
 
+    /// Takes a save snapshot of a chunk the caller keeps a holder for, clearing
+    /// its dirty flag. If no snapshot can be taken the dirty flag is restored.
+    fn take_held_chunk_save(&self, holder: &ChunkHolder) -> HeldChunkSave {
+        let chunk_pos = holder.get_pos();
+        let Some(chunk) = holder.try_chunk(ChunkStatus::StructureStarts) else {
+            // Matches save_chunk: StructureStarts is the first persisted
+            // chunk status, so lower-status chunks do not own durable
+            // runtime entity data.
+            return HeldChunkSave::Skipped;
+        };
+        let Some(status) = holder.published_status() else {
+            return HeldChunkSave::Skipped;
+        };
+        let world = self.world_gen_context.world();
+        let runtime_entities = world
+            .entity_manager()
+            .get_saveable_entities_for_chunk(chunk_pos);
+        let force = world.entity_manager().has_save_pending_for_chunk(chunk_pos);
+        let dirty = chunk.take_dirty();
+        let prepared = if dirty || force {
+            ChunkStorage::prepare_chunk_save(chunk, status, &runtime_entities, true)
+        } else {
+            None
+        };
+        match prepared {
+            Some(prepared) => HeldChunkSave::Prepared(prepared),
+            None if dirty => {
+                chunk.mark_dirty();
+                HeldChunkSave::Skipped
+            }
+            None if force => HeldChunkSave::Skipped,
+            None => HeldChunkSave::Clean,
+        }
+    }
+
+    /// Writes a snapshot from `take_held_chunk_save`. Returns whether it was
+    /// written; on failure the chunk is marked dirty so a later save retries.
+    async fn write_held_chunk_save(
+        self: &Arc<Self>,
+        holder: &ChunkHolder,
+        mut prepared: PreparedChunkSave,
+    ) -> bool {
+        let chunk_pos = holder.get_pos();
+        let handled_runtime_entity_ids = mem::take(&mut prepared.handled_runtime_entity_ids);
+        match self
+            .storage
+            .save_chunk_data(prepared, self.chunk_encoding_pool.as_ref())
+            .await
+        {
+            Ok(true) => {
+                self.world_gen_context
+                    .world()
+                    .entity_manager()
+                    .on_chunk_saved(chunk_pos, &handled_runtime_entity_ids);
+                true
+            }
+            Ok(false) => {
+                Self::mark_chunk_dirty_for_save_retry(holder);
+                false
+            }
+            Err(e) => {
+                tracing::error!(chunk = ?chunk_pos, "Failed to save chunk: {e}");
+                Self::mark_chunk_dirty_for_save_retry(holder);
+                false
+            }
+        }
+    }
+
+    /// Snapshots every changed chunk that is fully generated and still loaded,
+    /// for a periodic autosave. Call it between game ticks, while nothing
+    /// mutates world state, then hand the result to `write_autosave`.
+    ///
+    /// Chunks that are unloading are left to their own unload save, and chunks
+    /// still generating are left to the unload or shutdown save, because
+    /// generation may still be writing to them. Each snapshot holds a save
+    /// dependency, so its chunk cannot finish unloading, and be saved again,
+    /// before this snapshot is on disk.
+    pub(crate) fn prepare_autosave(&self) -> Vec<ChunkAutosave> {
+        let mut holders = Vec::new();
+        self.chunks.iter_sync(|_, holder| {
+            if holder.published_status() == Some(ChunkStatus::Full) {
+                holders.push(Arc::clone(holder));
+            }
+            true
+        });
+        holders
+            .into_iter()
+            .filter_map(|holder| match self.take_held_chunk_save(&holder) {
+                HeldChunkSave::Prepared(prepared) => Some(ChunkAutosave {
+                    dependency: holder.add_save_dependency(),
+                    holder,
+                    prepared,
+                }),
+                HeldChunkSave::Clean | HeldChunkSave::Skipped => None,
+            })
+            .collect()
+    }
+
+    /// Writes the snapshots from `prepare_autosave` and the region headers they
+    /// changed, keeping region files open. Returns the number of chunks written.
+    pub(crate) async fn write_autosave(
+        self: &Arc<Self>,
+        saves: Vec<ChunkAutosave>,
+    ) -> io::Result<usize> {
+        let mut saved_count = 0;
+        for save in saves {
+            if self.write_held_chunk_save(&save.holder, save.prepared).await {
+                saved_count += 1;
+            }
+            drop(save.dependency);
+        }
+        self.storage.flush_all().await?;
+        Ok(saved_count)
+    }
+
     /// Saves all dirty chunks to disk.
     ///
     /// This method should be called during graceful shutdown to ensure all
@@ -223,10 +355,6 @@ impl ChunkMap {
     ///
     /// Returns the number of chunks saved.
     #[instrument(level = "info", skip(self), name = "save_all_chunks")]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "shutdown persistence keeps chunk coverage and entity auditing in one pass"
-    )]
     pub async fn save_all_chunks(self: &Arc<Self>) -> io::Result<usize> {
         let mut saved_count = 0;
 
@@ -252,59 +380,19 @@ impl ChunkMap {
         // Save all chunks that have data
         for holder in &all_chunks {
             let chunk_pos = holder.get_pos();
-            let prepared = {
-                let Some(chunk) = holder.try_chunk(ChunkStatus::StructureStarts) else {
-                    // Matches save_chunk: StructureStarts is the first persisted
-                    // chunk status, so lower-status chunks do not own durable
-                    // runtime entity data.
+            let prepared = match self.take_held_chunk_save(holder) {
+                HeldChunkSave::Prepared(prepared) => prepared,
+                HeldChunkSave::Clean => {
+                    covered_chunk_positions.insert(chunk_pos);
                     continue;
-                };
-                let Some(status) = holder.published_status() else {
-                    continue;
-                };
-                let world = self.world_gen_context.world();
-                let runtime_entities = world
-                    .entity_manager()
-                    .get_saveable_entities_for_chunk(chunk_pos);
-                let force = world.entity_manager().has_save_pending_for_chunk(chunk_pos);
-                let dirty = chunk.take_dirty();
-                let prepared = if dirty || force {
-                    ChunkStorage::prepare_chunk_save(chunk, status, &runtime_entities, true)
-                } else {
-                    None
-                };
-                let Some(prepared) = prepared else {
-                    if dirty {
-                        chunk.mark_dirty();
-                    } else if !force {
-                        covered_chunk_positions.insert(chunk_pos);
-                    }
-                    continue;
-                };
-                prepared
+                }
+                HeldChunkSave::Skipped => continue,
             };
 
-            let mut prepared = prepared;
-            let handled_runtime_entity_ids = mem::take(&mut prepared.handled_runtime_entity_ids);
-            let world = self.world_gen_context.world();
             let _save_dependency = holder.add_save_dependency();
-            match self
-                .storage
-                .save_chunk_data(prepared, self.chunk_encoding_pool.as_ref())
-                .await
-            {
-                Ok(true) => {
-                    world
-                        .entity_manager()
-                        .on_chunk_saved(chunk_pos, &handled_runtime_entity_ids);
-                    covered_chunk_positions.insert(chunk_pos);
-                    saved_count += 1;
-                }
-                Ok(false) => Self::mark_chunk_dirty_for_save_retry(holder),
-                Err(e) => {
-                    tracing::error!(chunk = ?holder.get_pos(), "Failed to save chunk: {e}");
-                    Self::mark_chunk_dirty_for_save_retry(holder);
-                }
+            if self.write_held_chunk_save(holder, prepared).await {
+                covered_chunk_positions.insert(chunk_pos);
+                saved_count += 1;
             }
         }
 

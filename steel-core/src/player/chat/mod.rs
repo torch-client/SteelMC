@@ -2,9 +2,14 @@
 //!
 //! Groups the fields related to secure chat: message counters, signature cache,
 //! message validator, chat session, and message chain.
+//!
+//! Without the `secure-chat` feature there are no chat sessions or message chains:
+//! session updates are ignored and player chat is relayed unsigned.
 
+#[cfg(feature = "secure-chat")]
 pub mod message_chain;
 mod message_validator;
+#[cfg(feature = "secure-chat")]
 pub mod profile_key;
 mod signature_cache;
 
@@ -12,12 +17,15 @@ pub use message_validator::LastSeenMessagesValidator;
 pub use signature_cache::{LastSeen, MessageCache};
 
 use std::sync::Arc;
+#[cfg(feature = "secure-chat")]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "secure-chat")]
 use steel_crypto::{SignatureValidator, public_key_from_bytes};
+#[cfg(feature = "secure-chat")]
+use steel_protocol::packets::game::CPlayerInfoUpdate;
 use steel_protocol::packets::game::{
-    CPlayerChat, CPlayerInfoUpdate, CSystemChat, ChatTypeBound, FilterType, SChat, SChatAck,
-    SChatSessionUpdate,
+    CPlayerChat, CSystemChat, ChatTypeBound, FilterType, SChat, SChatAck, SChatSessionUpdate,
 };
 use steel_registry::{RegistryEntry, vanilla_chat_types};
 use steel_utils::translations;
@@ -29,10 +37,13 @@ use text_components::interactivity::{ClickEvent, HoverEvent};
 use crate::entity::Entity;
 use crate::player::Player;
 use crate::player::spam_throttler::TickThrottler;
+#[cfg(feature = "secure-chat")]
 use message_chain::SignedMessageChain;
+#[cfg(feature = "secure-chat")]
 use profile_key::RemoteChatSession;
 
 /// Vanilla `PlayerChatMessage.MESSAGE_EXPIRES_AFTER_SERVER`.
+#[cfg(feature = "secure-chat")]
 const MESSAGE_EXPIRES_AFTER_SERVER: Duration = Duration::from_mins(5);
 
 /// All chat-related state for a player.
@@ -50,13 +61,16 @@ pub struct ChatState {
     /// Validator for client acknowledgements of messages we've sent.
     pub message_validator: LastSeenMessagesValidator,
     /// Remote chat session containing the player's public key (if signed chat is enabled).
+    #[cfg(feature = "secure-chat")]
     pub chat_session: Option<RemoteChatSession>,
     /// Message chain state for tracking signed message sequence.
+    #[cfg(feature = "secure-chat")]
     pub message_chain: Option<SignedMessageChain>,
     chat_spam_throttler: TickThrottler,
     command_spam_throttler: TickThrottler,
 }
 
+#[cfg(feature = "secure-chat")]
 enum ChatSessionUpdateOutcome {
     Unchanged,
     MissingServiceKeys,
@@ -65,6 +79,7 @@ enum ChatSessionUpdateOutcome {
     Invalid(profile_key::ValidationError),
 }
 
+#[cfg(feature = "secure-chat")]
 fn validate_chat_session_update(
     old_profile_key: Option<&profile_key::ProfilePublicKeyData>,
     new_session: profile_key::RemoteChatSessionData,
@@ -98,7 +113,9 @@ impl ChatState {
             messages_received: 0,
             signature_cache: MessageCache::new(),
             message_validator: LastSeenMessagesValidator::new(),
+            #[cfg(feature = "secure-chat")]
             chat_session: None,
+            #[cfg(feature = "secure-chat")]
             message_chain: None,
             chat_spam_throttler: TickThrottler::new(
                 20,
@@ -165,6 +182,7 @@ impl Player {
         val
     }
 
+    #[cfg(feature = "secure-chat")]
     fn verify_chat_signature(
         &self,
         packet: &SChat,
@@ -243,6 +261,7 @@ impl Player {
         player.reset_last_action_time();
         let chat_message = packet.message.clone();
 
+        #[cfg(feature = "secure-chat")]
         let verification_result = if let Some(_signature) = &packet.signature {
             match self.verify_chat_signature(&packet) {
                 Ok((link, last_seen)) => Some(Ok((link, last_seen))),
@@ -257,6 +276,9 @@ impl Player {
         } else {
             None
         };
+        // Without signed chat every message takes the unsigned path below.
+        #[cfg(not(feature = "secure-chat"))]
+        let verification_result: Option<Result<((), LastSeen), String>> = None;
 
         if self.server().enforces_secure_chat() {
             match &verification_result {
@@ -369,6 +391,7 @@ impl Player {
     /// Updates the player's chat session and initializes the message chain.
     ///
     /// This should be called when receiving a `ChatSessionUpdate` packet from the client.
+    #[cfg(feature = "secure-chat")]
     pub fn set_chat_session(&self, session: RemoteChatSession) {
         let chain = SignedMessageChain::new(self.gameprofile.id, session.session_id);
 
@@ -405,11 +428,13 @@ impl Player {
     }
 
     /// Gets a reference to the player's chat session if present
+    #[cfg(feature = "secure-chat")]
     pub fn chat_session(&self) -> Option<RemoteChatSession> {
         self.chat().lock().chat_session.clone()
     }
 
     /// Checks if the player has a valid chat session
+    #[cfg(feature = "secure-chat")]
     pub fn has_chat_session(&self) -> bool {
         self.chat().lock().chat_session.is_some()
     }
@@ -417,6 +442,7 @@ impl Player {
     /// Handles a chat session update packet from the client.
     ///
     /// This validates the player's profile key and initializes signed chat if valid.
+    #[cfg(feature = "secure-chat")]
     pub fn handle_chat_session_update(&self, packet: SChatSessionUpdate) {
         log::info!("Player {} sent chat session update", self.gameprofile.name);
 
@@ -479,6 +505,15 @@ impl Player {
         }
     }
 
+    /// Ignores a chat session update: without the `secure-chat` feature chat stays unsigned.
+    #[cfg(not(feature = "secure-chat"))]
+    pub fn handle_chat_session_update(&self, _packet: SChatSessionUpdate) {
+        log::debug!(
+            "Ignoring chat session update from {}: signed chat is not compiled in",
+            self.gameprofile.name
+        );
+    }
+
     /// Handles a chat acknowledgment packet from the client.
     pub fn handle_chat_ack(&self, packet: SChatAck) {
         if let Err(err) = self
@@ -497,17 +532,21 @@ impl Player {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "secure-chat")]
     use steel_crypto::{
         CryptError, SignatureValidator, generate_key_pair, signature::SignatureUpdater,
     };
+    #[cfg(feature = "secure-chat")]
     use uuid::Uuid;
 
-    use super::{
-        ChatSessionUpdateOutcome, ChatState, Player, profile_key, validate_chat_session_update,
-    };
+    use super::{ChatState, Player};
+    #[cfg(feature = "secure-chat")]
+    use super::{ChatSessionUpdateOutcome, profile_key, validate_chat_session_update};
 
+    #[cfg(feature = "secure-chat")]
     struct FixedValidator(bool);
 
+    #[cfg(feature = "secure-chat")]
     impl SignatureValidator for FixedValidator {
         fn validate(
             &self,
@@ -518,6 +557,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "secure-chat")]
     fn session(expires_at_millis: i64) -> profile_key::RemoteChatSessionData {
         let (_, public_key) = generate_key_pair().expect("test player key should generate");
         profile_key::RemoteChatSessionData {
@@ -559,6 +599,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "secure-chat")]
     fn unchanged_profile_key_does_not_reset_the_session() {
         let current = session(2);
         let new_session = profile_key::RemoteChatSessionData {
@@ -578,6 +619,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "secure-chat")]
     fn expiry_downgrade_precedes_service_key_availability() {
         let current = session(2);
 
@@ -593,6 +635,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "secure-chat")]
     fn missing_service_keys_ignore_new_session() {
         assert!(matches!(
             validate_chat_session_update(None, session(1), Uuid::new_v4(), None),
@@ -601,6 +644,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "secure-chat")]
     fn service_signature_result_controls_session_acceptance() {
         assert!(matches!(
             validate_chat_session_update(

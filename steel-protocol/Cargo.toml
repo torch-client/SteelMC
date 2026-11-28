@@ -44,5 +44,9 @@ flate2.workspace = true
 replace_with.workspace = true
 text_components.workspace = true
 
+[features]
+default = ["fetch-server-jar"]
+fetch-server-jar = ["steel-utils/fetch-server-jar", "steel-registry/fetch-server-jar"]
+
 [lints]
 workspace = true

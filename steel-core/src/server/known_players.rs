@@ -1,6 +1,8 @@
+#[cfg(feature = "mojang-services")]
+use super::lookup_online_profile;
 use super::{
     Arc, GameProfile, KnownPlayer, KnownPlayerNameLookup, KnownPlayers, ProfileLookupError, Server,
-    Uuid, io, is_valid_player_name, lookup_online_profile, offline_uuid,
+    Uuid, io, is_valid_player_name, offline_uuid,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,12 +167,16 @@ impl Server {
             return Err(ProfileLookupError::UnknownPlayer(name.to_owned()));
         }
 
+        #[cfg(feature = "mojang-services")]
         let profile = lookup_online_profile(
             &self.profile_lookup_client,
             self.config.profile_server.as_deref(),
             name,
         )
         .await?;
+        // Without the profile service, names resolve as offline mode resolves them.
+        #[cfg(not(feature = "mojang-services"))]
+        let profile = KnownPlayer::new(offline_uuid(name), name.to_owned());
         self.record_known_profile(profile.uuid(), profile.last_known_name().to_owned());
         Ok(profile)
     }

@@ -18,7 +18,7 @@ use crate::density::{
 };
 
 use super::TranspilerInput;
-use super::bounds::compute_bounds;
+use super::bounds::{Bound, Sym, compute_bounds};
 use super::context::TranspileContext;
 use super::fingerprint::{collect_expensive_subexprs, fingerprint, is_cse_candidate};
 use super::naming::{named_fn_field_ident, named_fn_ident, named_fn_ident_4x, noise_field_ident};
@@ -45,15 +45,15 @@ impl TranspileContext {
 
         match df {
             DensityFunction::Constant(c) => {
-                let val = Literal::f64_unsuffixed(c.value);
+                let val = self.f64_lit(c.value);
                 quote! { #val }
             }
 
             DensityFunction::YClampedGradient(g) => {
-                let from_y = Literal::f64_unsuffixed(f64::from(g.from_y));
-                let to_y = Literal::f64_unsuffixed(f64::from(g.to_y));
-                let from_val = Literal::f64_unsuffixed(g.from_value);
-                let to_val = Literal::f64_unsuffixed(g.to_value);
+                let from_y = self.i32_as_f64(g.from_y);
+                let to_y = self.i32_as_f64(g.to_y);
+                let from_val = self.f64_lit(g.from_value);
+                let to_val = self.f64_lit(g.to_value);
                 quote! { map_clamped(y, #from_y, #to_y, #from_val, #to_val) }
             }
 
@@ -67,8 +67,8 @@ impl TranspileContext {
                     }
                 }
                 let field = noise_field_ident(&n.noise_id);
-                let xz_scale = Literal::f64_unsuffixed(n.xz_scale);
-                let y_scale = Literal::f64_unsuffixed(n.y_scale);
+                let xz_scale = self.f64_lit(n.xz_scale);
+                let y_scale = self.f64_lit(n.y_scale);
                 if is_flat || n.y_scale == 0.0 {
                     quote! { noises.#field.get_value_xz(x * #xz_scale, z * #xz_scale) }
                 } else {
@@ -81,8 +81,8 @@ impl TranspileContext {
                 let dy = self.gen_expr(&sn.shift_y, input, is_flat);
                 let dz = self.gen_expr(&sn.shift_z, input, is_flat);
                 let field = noise_field_ident(&sn.noise_id);
-                let xz_scale = Literal::f64_unsuffixed(sn.xz_scale);
-                let y_scale = Literal::f64_unsuffixed(sn.y_scale);
+                let xz_scale = self.f64_lit(sn.xz_scale);
+                let y_scale = self.f64_lit(sn.y_scale);
                 // Vanilla formula: x * xz_scale + dx (multiply THEN add shift)
                 if is_flat || sn.y_scale == 0.0 {
                     quote! {{
@@ -154,10 +154,10 @@ impl TranspileContext {
                     TwoArgType::Add => quote! { ((#a) + (#b)) },
                     TwoArgType::Mul => quote! { ((#a) * (#b)) },
                     TwoArgType::Min => {
-                        let (b_lo, _b_hi) = compute_bounds(&t.argument2, input);
-                        if b_lo.is_finite() {
+                        let (b_lo, _b_hi): (Sym, Sym) = compute_bounds(&t.argument2, input);
+                        if b_lo.value().is_finite() {
                             // If `a <= b_lo`, then `b >= b_lo >= a`, so `min(a, b) = a`.
-                            let b_lo_lit = Literal::f64_unsuffixed(b_lo);
+                            let b_lo_lit = self.bound_lit(&b_lo);
                             quote! {{
                                 let __sc_a = #a;
                                 if __sc_a <= #b_lo_lit {
@@ -176,10 +176,10 @@ impl TranspileContext {
                         }
                     }
                     TwoArgType::Max => {
-                        let (_b_lo, b_hi) = compute_bounds(&t.argument2, input);
-                        if b_hi.is_finite() {
+                        let (_b_lo, b_hi): (Sym, Sym) = compute_bounds(&t.argument2, input);
+                        if b_hi.value().is_finite() {
                             // If `a >= b_hi`, then `b <= b_hi <= a`, so `max(a, b) = a`.
-                            let b_hi_lit = Literal::f64_unsuffixed(b_hi);
+                            let b_hi_lit = self.bound_lit(&b_hi);
                             quote! {{
                                 let __sc_a = #a;
                                 if __sc_a >= #b_hi_lit {
@@ -230,14 +230,14 @@ impl TranspileContext {
 
             DensityFunction::Clamp(c) => {
                 let inner = self.gen_expr(&c.input, input, is_flat);
-                let min = Literal::f64_unsuffixed(c.min);
-                let max = Literal::f64_unsuffixed(c.max);
+                let min = self.f64_lit(c.min);
+                let max = self.f64_lit(c.max);
                 quote! { clamp(#inner, #min, #max) }
             }
 
             DensityFunction::RangeChoice(rc) => {
-                let min = Literal::f64_unsuffixed(rc.min_inclusive);
-                let max = Literal::f64_unsuffixed(rc.max_exclusive);
+                let min = self.f64_lit(rc.min_inclusive);
+                let max = self.f64_lit(rc.max_exclusive);
 
                 // Generate input expression BEFORE registering any CSE
                 // bindings (otherwise a self-referencing input produces
@@ -275,7 +275,7 @@ impl TranspileContext {
                 // Drop bound checks proven dead by static input bounds — vanilla
                 // RangeChoice often uses sentinel bounds like `-1_000_000` for
                 // "unbounded below" that the input's actual range never violates.
-                let (in_lo, in_hi) = compute_bounds(&rc.input, input);
+                let (in_lo, in_hi): (f64, f64) = compute_bounds(&rc.input, input);
                 let lower_dead = in_lo >= rc.min_inclusive;
                 let upper_dead = in_hi < rc.max_exclusive;
 
@@ -327,7 +327,7 @@ impl TranspileContext {
                 for (threshold, function_expr) in
                     interval.thresholds.iter().zip(earlier_exprs.iter()).rev()
                 {
-                    let threshold = Literal::f64_unsuffixed(*threshold);
+                    let threshold = self.f64_lit(*threshold);
                     let else_expr = branch_expr;
                     branch_expr = quote! {
                         if v < #threshold { #function_expr } else { #else_expr }
@@ -393,8 +393,8 @@ impl TranspileContext {
                 let upper_expr = self.gen_expr(&fts.upper_bound, input, is_flat);
                 // density uses y — generate with is_flat=false so it references our loop var
                 let density_expr = self.gen_expr(&fts.density, input, false);
-                let cell_height = Literal::f64_unsuffixed(f64::from(fts.cell_height));
-                let lower_bound = Literal::f64_unsuffixed(f64::from(fts.lower_bound));
+                let cell_height = self.i32_as_f64(fts.cell_height);
+                let lower_bound = self.i32_as_f64(fts.lower_bound);
                 quote! {{
                     let __upper = #upper_expr;
                     let __top_y = (__upper / #cell_height).floor() * #cell_height;
@@ -475,7 +475,7 @@ impl TranspileContext {
             .iter()
             .map(|p| match &p.value {
                 SplineValue::Constant(c) => {
-                    let lit = Literal::f32_unsuffixed(*c);
+                    let lit = self.f32_lit(*c);
                     quote! { #lit }
                 }
                 SplineValue::Spline(nested) => {
@@ -497,8 +497,8 @@ impl TranspileContext {
         // Single-point spline: degenerate — just return value + derivative * (coord - loc),
         // matching `evaluate_spline`'s extrapolation arms.
         if n_points == 1 {
-            let loc = Literal::f32_unsuffixed(spline.points[0].location);
-            let der = Literal::f32_unsuffixed(spline.points[0].derivative);
+            let loc = self.f32_lit(spline.points[0].location);
+            let der = self.f32_lit(spline.points[0].derivative);
             let v = &value_exprs[0];
             return quote! {{
                 let __coord = (#coord) as f32;
@@ -511,10 +511,10 @@ impl TranspileContext {
         //   L_i ≤ coord < L_{i+1}          → hermite interp on [i, i+1)
         //   coord ≥ L_{last}               → extrapolate after
         let last = n_points - 1;
-        let l0 = Literal::f32_unsuffixed(spline.points[0].location);
-        let d0 = Literal::f32_unsuffixed(spline.points[0].derivative);
-        let l_last = Literal::f32_unsuffixed(spline.points[last].location);
-        let d_last = Literal::f32_unsuffixed(spline.points[last].derivative);
+        let l0 = self.f32_lit(spline.points[0].location);
+        let d0 = self.f32_lit(spline.points[0].derivative);
+        let l_last = self.f32_lit(spline.points[last].location);
+        let d_last = self.f32_lit(spline.points[last].derivative);
         let v0 = &value_exprs[0];
         let v_last = &value_exprs[last];
 
@@ -527,10 +527,10 @@ impl TranspileContext {
             }
         });
         for i in 0..last {
-            let li = Literal::f32_unsuffixed(spline.points[i].location);
-            let li1 = Literal::f32_unsuffixed(spline.points[i + 1].location);
-            let di = Literal::f32_unsuffixed(spline.points[i].derivative);
-            let di1 = Literal::f32_unsuffixed(spline.points[i + 1].derivative);
+            let li = self.f32_lit(spline.points[i].location);
+            let li1 = self.f32_lit(spline.points[i + 1].location);
+            let di = self.f32_lit(spline.points[i].derivative);
+            let di1 = self.f32_lit(spline.points[i + 1].derivative);
             let vi = &value_exprs[i];
             let vi1 = &value_exprs[i + 1];
             // Hermite cubic, op-order matching `spline_eval::hermite_interpolate`
@@ -639,7 +639,7 @@ impl TranspileContext {
 
         match df {
             DensityFunction::Constant(c) => {
-                let val = Literal::f64_unsuffixed(c.value);
+                let val = self.f64_lit(c.value);
                 quote! { f64x4::splat(#val) }
             }
 
@@ -654,8 +654,8 @@ impl TranspileContext {
                     }
                 }
                 let field = noise_field_ident(&n.noise_id);
-                let xz_scale = Literal::f64_unsuffixed(n.xz_scale);
-                let y_scale = Literal::f64_unsuffixed(n.y_scale);
+                let xz_scale = self.f64_lit(n.xz_scale);
+                let y_scale = self.f64_lit(n.y_scale);
                 if n.y_scale == 0.0 {
                     quote! {
                         f64x4::splat(noises.#field.get_value_xz(
@@ -720,10 +720,10 @@ impl TranspileContext {
                 // Scalar form: `if t < 0 { from_v } else if t > 1 { to_v } else
                 // { from_v + t * (to_v - from_v) }` — preserved bit-identically
                 // via mask-select. `ys` holds integer-valued f64s already.
-                let from_y = Literal::f64_unsuffixed(f64::from(g.from_y));
-                let to_y = Literal::f64_unsuffixed(f64::from(g.to_y));
-                let from_val = Literal::f64_unsuffixed(g.from_value);
-                let to_val = Literal::f64_unsuffixed(g.to_value);
+                let from_y = self.i32_as_f64(g.from_y);
+                let to_y = self.i32_as_f64(g.to_y);
+                let from_val = self.f64_lit(g.from_value);
+                let to_val = self.f64_lit(g.to_value);
                 quote! {{
                     let __t = (ys - f64x4::splat(#from_y))
                         / f64x4::splat(#to_y - #from_y);
@@ -780,8 +780,8 @@ impl TranspileContext {
                     let dy = self.gen_expr(&sn.shift_y, input, is_flat);
                     let dz = self.gen_expr(&sn.shift_z, input, is_flat);
                     let field = noise_field_ident(&sn.noise_id);
-                    let xz_scale = Literal::f64_unsuffixed(sn.xz_scale);
-                    let y_scale = Literal::f64_unsuffixed(sn.y_scale);
+                    let xz_scale = self.f64_lit(sn.xz_scale);
+                    let y_scale = self.f64_lit(sn.y_scale);
                     if sn.y_scale == 0.0 {
                         // Y-independent overall — splat the scalar result.
                         quote! {{
@@ -848,8 +848,8 @@ impl TranspileContext {
 
             DensityFunction::Clamp(c) => {
                 let inner = self.gen_expr_simd(&c.input, input, is_flat);
-                let min = Literal::f64_unsuffixed(c.min);
-                let max = Literal::f64_unsuffixed(c.max);
+                let min = self.f64_lit(c.min);
+                let max = self.f64_lit(c.max);
                 // Scalar `clamp` is `if v < min { min } else if v > max { max }
                 // else { v }`. SIMD `simd_max(min).simd_min(max)` matches lane
                 // by lane for finite values (no NaN in density values).
@@ -925,13 +925,13 @@ impl TranspileContext {
                         quote! { ((#a) * (#b)) }
                     }
                     TwoArgType::Min => {
-                        let (b_lo, _) = compute_bounds(&t.argument2, input);
+                        let (b_lo, _): (Sym, Sym) = compute_bounds(&t.argument2, input);
                         let a = self.gen_expr_simd(&t.argument1, input, is_flat);
                         let b = self.gen_expr_simd(&t.argument2, input, is_flat);
-                        if b_lo.is_finite() {
+                        if b_lo.value().is_finite() {
                             // If `a <= b_lo` for all lanes, then `b >= b_lo >= a`,
                             // so `min(a, b) = a`; the right operand is skipped.
-                            let b_lo_lit = Literal::f64_unsuffixed(b_lo);
+                            let b_lo_lit = self.bound_lit(&b_lo);
                             quote! {{
                                 let __sc_a = #a;
                                 if __sc_a.simd_le(f64x4::splat(#b_lo_lit)).all() {
@@ -945,11 +945,11 @@ impl TranspileContext {
                         }
                     }
                     TwoArgType::Max => {
-                        let (_, b_hi) = compute_bounds(&t.argument2, input);
+                        let (_, b_hi): (Sym, Sym) = compute_bounds(&t.argument2, input);
                         let a = self.gen_expr_simd(&t.argument1, input, is_flat);
                         let b = self.gen_expr_simd(&t.argument2, input, is_flat);
-                        if b_hi.is_finite() {
-                            let b_hi_lit = Literal::f64_unsuffixed(b_hi);
+                        if b_hi.value().is_finite() {
+                            let b_hi_lit = self.bound_lit(&b_hi);
                             quote! {{
                                 let __sc_a = #a;
                                 if __sc_a.simd_ge(f64x4::splat(#b_hi_lit)).all() {
@@ -1023,8 +1023,8 @@ impl TranspileContext {
                     self.cse_bindings_simd.remove(fp);
                 }
 
-                let min = Literal::f64_unsuffixed(rc.min_inclusive);
-                let max = Literal::f64_unsuffixed(rc.max_exclusive);
+                let min = self.f64_lit(rc.min_inclusive);
+                let max = self.f64_lit(rc.max_exclusive);
                 // `__v` is bound first so the hoisted bindings (which may
                 // reference the input) and the branches can use it. The hoisted
                 // subexprs are common to both branches, so whichever branch the

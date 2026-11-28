@@ -5,7 +5,7 @@
 
 use std::fs;
 
-use crate::generator_functions::generate_option;
+use crate::generator_functions::{generate_option, sorted_dir_entries};
 use heck::ToShoutySnakeCase;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
@@ -89,9 +89,7 @@ pub(crate) fn build() -> TokenStream {
     let mut chat_types = Vec::new();
 
     // Read all chat type JSON files
-    for entry in fs::read_dir(chat_type_dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
+    for path in sorted_dir_entries(chat_type_dir) {
 
         if path.extension().and_then(|s| s.to_str()) == Some("json") {
             let chat_type_name = path.file_stem().unwrap().to_str().unwrap().to_string();

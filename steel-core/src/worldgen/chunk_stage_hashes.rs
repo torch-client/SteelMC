@@ -1081,6 +1081,10 @@ fn chunk_stage_hashes_inner() {
     use steel_worldgen::biomes::BiomeSourceKind;
 
     init_globals();
+    #[cfg(feature = "external-worldgen-data")]
+    steel_worldgen::data::install_for_tests();
+    #[cfg(feature = "external-structure-data")]
+    steel_registry::structure_data::install_for_tests();
 
     let expected = load_expected_hashes();
     let seed = expected.seed;

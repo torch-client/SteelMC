@@ -1,19 +1,26 @@
 use super::tick_overload::TickOverloadGuard;
 use super::world_tick_workers::{WorldTickWorkerError, WorldTickWorkers};
 use super::{
-    Arc, CCommandSuggestions, CHUNK_SENDING_TPS, COMMAND_DATA_AUTOSAVE_INTERVAL,
-    COMMAND_REQUESTS_PER_TICK, COMMAND_RESUMPTIONS_PER_TICK, CancellationToken, ChunkPos,
-    ChunkSender, CommandExecutionContext, CommandExecutionOwner, CommandRequest,
-    CommandResultCallback, CommandSender, CommandSource, Duration, EncodedChunk,
+    AUTOSAVE_INTERVAL, Arc, CCommandSuggestions, CHUNK_SENDING_TPS, COMMAND_REQUESTS_PER_TICK,
+    COMMAND_RESUMPTIONS_PER_TICK, CancellationToken, ChunkPos, ChunkSender, CommandExecutionContext,
+    CommandExecutionOwner, CommandRequest, CommandResultCallback, CommandSender, CommandSource,
+    Duration, EncodedChunk,
     ExecutionCommandSource, ExecutionStop, GameTickTaskGuard, GlobalPlayerData, Instant, JoinSet,
     MenuRemovalStatus, NetworkConnection, PendingCommandExecutionQueue, PersistentPlayerData,
     Player, SEND_PLAYER_INFO_INTERVAL, SLOW_CHUNK_TICK_THRESHOLD, Server, StringReader,
     SuggestionError, Suggestions, TAB_LIST_UPDATE_INTERVAL, TabListTickStats, ThreadPool, World,
     command_suggestions_packet, sleep, spawn_blocking,
 };
+use crate::world::WorldAutosave;
 use steel_registry::vanilla_custom_stats;
 use steel_utils::threading::{available_worker_threads, worker_threads_for_available};
 use steel_utils::translations;
+
+/// Worlds and online players captured by `Server::prepare_autosave`.
+struct Autosave {
+    worlds: Vec<(Arc<World>, WorldAutosave)>,
+    players: Vec<(Arc<Player>, String, PersistentPlayerData)>,
+}
 
 impl Server {
     pub(super) fn advance_server_tick(&self) -> (u64, bool) {
@@ -183,11 +190,11 @@ impl Server {
         };
         let mut next_tick_time = Instant::now();
         let mut overload_guard = TickOverloadGuard::new();
-        let mut next_command_data_autosave = Instant::now() + COMMAND_DATA_AUTOSAVE_INTERVAL;
+        let mut next_autosave = Instant::now() + AUTOSAVE_INTERVAL;
         let mut player_info_ticks = 0_u64;
         let mut pending_command_executions = PendingCommandExecutionQueue::<CommandSource>::new();
         let mut player_disconnect_saves = JoinSet::new();
-        let mut command_data_autosaves = JoinSet::new();
+        let mut autosaves = JoinSet::new();
 
         loop {
             if cancel_token.is_cancelled() {
@@ -266,10 +273,7 @@ impl Server {
 
             self.process_domain_switches();
 
-            self.tick_command_data_autosave(
-                &mut next_command_data_autosave,
-                &mut command_data_autosaves,
-            );
+            self.tick_autosave(&mut next_autosave, &mut autosaves);
 
             let tab_list_tick_stats = self.record_tick_and_capture_tab_stats(
                 tick_count,
@@ -302,9 +306,9 @@ impl Server {
                 log::error!("Player disconnect save task failed during shutdown: {error}");
             }
         }
-        while let Some(result) = command_data_autosaves.join_next().await {
+        while let Some(result) = autosaves.join_next().await {
             if let Err(error) = result {
-                log::error!("Command data autosave task failed during shutdown: {error}");
+                log::error!("Autosave task failed during shutdown: {error}");
             }
         }
     }
@@ -321,41 +325,106 @@ impl Server {
             .then(|| TabListTickStats::capture(&tick_manager))
     }
 
-    async fn autosave_command_data(&self) {
-        tracing::debug!("Command data autosave started");
-        let results = self.save_command_data().await;
-        match results.scoreboards {
-            Ok(saved) => tracing::debug!(saved, "Domain scoreboard autosave completed"),
-            Err(error) => tracing::error!(%error, "Domain scoreboard autosave failed"),
-        }
-        match results.storage {
-            Ok(saved) => tracing::debug!(saved, "Domain command-storage autosave completed"),
-            Err(error) => tracing::error!(%error, "Domain command-storage autosave failed"),
-        }
+    /// Snapshots worlds and online players for an autosave. Runs between game
+    /// ticks, like vanilla's autosave on the server thread.
+    fn prepare_autosave(&self) -> Autosave {
+        let worlds = self
+            .worlds
+            .values()
+            .map(|world| (Arc::clone(world), world.prepare_autosave()))
+            .collect();
+        let players = self
+            .get_players()
+            .into_iter()
+            .map(|player| {
+                let domain = player.get_world().domain().to_owned();
+                let data = PersistentPlayerData::from_player(&player);
+                (player, domain, data)
+            })
+            .collect();
+        Autosave { worlds, players }
     }
 
-    fn tick_command_data_autosave(
-        self: &Arc<Self>,
-        next_autosave: &mut Instant,
-        saves: &mut JoinSet<()>,
-    ) {
-        while let Some(result) = saves.try_join_next() {
-            if let Err(error) = result {
-                log::error!("Command data autosave task failed: {error}");
+    /// Writes a snapshot from `prepare_autosave`, then command-owned data.
+    async fn write_autosave(&self, save: Autosave) {
+        let start = Instant::now();
+        let mut chunks = 0;
+        for (world, world_save) in save.worlds {
+            chunks += world.write_autosave(world_save).await;
+        }
+
+        let mut players = 0;
+        for (player, domain, data) in save.players {
+            let uuid = player.gameprofile.id;
+            match self
+                .player_data_storage
+                .save_domain_data(&domain, uuid, &data)
+                .await
+            {
+                Ok(()) => players += 1,
+                Err(error) => log::error!("Failed to autosave player {uuid} domain data: {error}"),
+            }
+            if let Err(error) = self
+                .player_data_storage
+                .save_global(
+                    uuid,
+                    &GlobalPlayerData {
+                        last_active_domain: domain,
+                    },
+                )
+                .await
+            {
+                log::error!("Failed to autosave player {uuid} global data: {error}");
             }
         }
-        if Instant::now() < *next_autosave {
+
+        let results = self.save_command_data().await;
+        if let Err(error) = results.scoreboards {
+            tracing::error!(%error, "Domain scoreboard autosave failed");
+        }
+        if let Err(error) = results.storage {
+            tracing::error!(%error, "Domain command-storage autosave failed");
+        }
+        log::info!(
+            "Autosaved {chunks} chunks and {players} players in {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// Starts an autosave every `AUTOSAVE_INTERVAL`. The snapshot is taken here,
+    /// between ticks; the disk writes run in `saves` while ticking continues.
+    fn tick_autosave(self: &Arc<Self>, next_autosave: &mut Instant, saves: &mut JoinSet<()>) {
+        while let Some(result) = saves.try_join_next() {
+            if let Err(error) = result {
+                log::error!("Autosave task failed: {error}");
+            }
+        }
+        let requested = self.save_requested.load(std::sync::atomic::Ordering::Relaxed);
+        if !requested && Instant::now() < *next_autosave {
             return;
         }
-        if saves.is_empty() {
-            let server = Arc::clone(self);
-            saves.spawn(async move {
-                server.autosave_command_data().await;
-            });
-        } else {
-            tracing::warn!("Skipping command data autosave while the previous save runs");
+        if !saves.is_empty() {
+            // A requested save waits for the running one rather than being dropped.
+            if requested {
+                return;
+            }
+            tracing::warn!("Skipping autosave while the previous save runs");
+            *next_autosave = Instant::now() + AUTOSAVE_INTERVAL;
+            return;
         }
-        *next_autosave = Instant::now() + COMMAND_DATA_AUTOSAVE_INTERVAL;
+        // A disconnect save holds this only for an instant; retry next tick.
+        let Ok(write_guard) = Arc::clone(&self.autosave_writes).try_lock_owned() else {
+            return;
+        };
+        self.save_requested
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let save = self.prepare_autosave();
+        let server = Arc::clone(self);
+        saves.spawn(async move {
+            server.write_autosave(save).await;
+            drop(write_guard);
+        });
+        *next_autosave = Instant::now() + AUTOSAVE_INTERVAL;
     }
 
     fn tick_pending_command_executions(
