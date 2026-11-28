@@ -1205,6 +1205,8 @@ mod tests {
 
     #[test]
     fn biome_source_cache_key_includes_seed() {
+        #[cfg(feature = "external-worldgen-data")]
+        crate::data::install_for_tests();
         let overworld_one = BiomeSourceKind::overworld(1);
         let overworld_two = BiomeSourceKind::overworld(2);
         let nether_one = BiomeSourceKind::nether(1);

@@ -72,6 +72,8 @@ fn within_manhattan_iteration_starts_in_vanilla_order() {
 
 #[test]
 fn vanilla_feature_sorter_builds_for_all_builtin_biome_sources() {
+    #[cfg(feature = "external-worldgen-data")]
+    steel_worldgen::data::install_for_tests();
     let mut registry = Registry::new_vanilla();
     registry.freeze();
 

@@ -60,32 +60,42 @@ impl Debug for Level {
     }
 }
 
+// The three macros below write through `STEEL_LOGGER`, which the server binary
+// installs. A process that embeds the server without one (no console) skips
+// the line instead of panicking in whatever task logged it.
+
 /// A log macro for console input.
 #[macro_export]
 macro_rules! console {
     ($($arg:tt)+) =>
-        ($crate::logger::STEEL_LOGGER.get().expect("Steel logger isn't initialized!").log(
-            $crate::logger::Level::Console,
-            $crate::logger::LogData::message(format!($($arg)+)),
-        ));
+        (if let Some(logger) = $crate::logger::STEEL_LOGGER.get() {
+            logger.log(
+                $crate::logger::Level::Console,
+                $crate::logger::LogData::message(format!($($arg)+)),
+            );
+        });
 }
 /// A log macro for chat messages, provide first the player name, and then the format.
 #[macro_export]
 macro_rules! chat {
     ($player:expr,$($arg:tt)+) =>
-        ($crate::logger::STEEL_LOGGER.get().expect("Steel logger isn't initialized!").log(
-            $crate::logger::Level::Chat($player),
-            $crate::logger::LogData::message(format!($($arg)+)),
-        ));
+        (if let Some(logger) = $crate::logger::STEEL_LOGGER.get() {
+            logger.log(
+                $crate::logger::Level::Chat($player),
+                $crate::logger::LogData::message(format!($($arg)+)),
+            );
+        });
 }
 /// A log macro for commands, provide first the player name, and then the format.
 #[macro_export]
 macro_rules! command {
     ($player:expr,$($arg:tt)+) =>
-        ($crate::logger::STEEL_LOGGER.get().expect("Steel logger isn't initialized!").log(
-            $crate::logger::Level::Command($player),
-            $crate::logger::LogData::message(format!($($arg)+)),
-        ));
+        (if let Some(logger) = $crate::logger::STEEL_LOGGER.get() {
+            logger.log(
+                $crate::logger::Level::Command($player),
+                $crate::logger::LogData::message(format!($($arg)+)),
+            );
+        });
 }
 
 /// A message visitor for the Steel Logger

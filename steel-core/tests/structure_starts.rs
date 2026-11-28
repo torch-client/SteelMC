@@ -229,6 +229,8 @@ fn structure_starts_inner() {
     use steel_worldgen::biomes::BiomeSourceKind;
 
     init_vanilla_registry();
+    #[cfg(feature = "external-worldgen-data")]
+    steel_worldgen::data::install_for_tests();
 
     let expected = load_expected();
     let seed = expected.seed;

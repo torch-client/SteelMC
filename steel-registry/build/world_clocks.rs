@@ -5,6 +5,7 @@
 
 use std::fs;
 
+use crate::generator_functions::sorted_dir_entries;
 use heck::ToShoutySnakeCase;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
@@ -19,9 +20,7 @@ pub(crate) fn build() -> TokenStream {
     let mut world_clocks = Vec::new();
 
     // Read all world_clock JSON files
-    for entry in fs::read_dir(world_clock_dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
+    for path in sorted_dir_entries(world_clock_dir) {
 
         if path.extension().and_then(|s| s.to_str()) == Some("json") {
             let world_clock_name = path.file_stem().unwrap().to_str().unwrap().to_string();

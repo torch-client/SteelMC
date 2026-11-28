@@ -68,7 +68,7 @@ phf_codegen.workspace = true
 chrono.workspace = true
 heck.workspace = true
 text_components = { workspace = true, features = ["build"] }
-reqwest = { workspace = true, features = ["blocking"] }
+reqwest = { workspace = true, features = ["blocking"], optional = true }
 sha1.workspace = true
 zip = { version = "9.4.0", default-features = false, features = ["deflate"] }
 
@@ -88,7 +88,11 @@ harness = false
 workspace = true
 
 [features]
+default = ["fetch-server-jar"]
 fmt = ["dep:prettyplease", "dep:syn"]
+# Lets the build script download the Minecraft server jar when `build_assets/`
+# is missing or outdated. Without it the jar is read from `STEEL_SERVER_JAR`.
+fetch-server-jar = ["dep:reqwest"]
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true, features = ["fs"] }

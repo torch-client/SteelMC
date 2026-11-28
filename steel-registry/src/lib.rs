@@ -82,6 +82,8 @@ pub mod sound_event;
 pub mod stat;
 pub mod steel_ticket_types;
 pub mod structure;
+#[cfg(feature = "external-structure-data")]
+pub mod structure_data;
 pub use structure::processor as structure_processor;
 pub use structure::set as structure_set;
 pub use structure::template_pool;
@@ -452,7 +454,11 @@ pub mod vanilla_structure_processors;
     reason = "generated vanilla template pool data is emitted by the registry build script"
 )]
 #[rustfmt::skip]
-#[path = "generated/vanilla_template_pools.rs"]
+#[cfg_attr(not(feature = "external-structure-data"), path = "generated/vanilla_template_pools.rs")]
+#[cfg_attr(
+    feature = "external-structure-data",
+    path = "generated_external/vanilla_template_pools.rs"
+)]
 pub mod vanilla_template_pools;
 
 #[allow(warnings)]

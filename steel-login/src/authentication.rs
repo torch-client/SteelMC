@@ -1,11 +1,15 @@
 //! Mojang authentication implementation.
 //!
 //! Handles authentication with Mojang's session servers for online mode.
+//! The session server request needs the `mojang-auth` feature.
 
+#[cfg(feature = "mojang-auth")]
 use reqwest::{StatusCode, Url};
+#[cfg(feature = "mojang-auth")]
 use steel_core::player::GameProfile;
 use thiserror::Error;
 
+#[cfg(feature = "mojang-auth")]
 const DEFAULT_AUTH_SERVER: &str = "https://sessionserver.mojang.com/session/minecraft/hasJoined";
 
 /// An error that can occur during Mojang authentication.
@@ -33,6 +37,7 @@ pub enum AuthError {
     #[error("Invalid authentication server URL")]
     InvalidAuthServer(String),
     /// An unknown status code was returned.
+    #[cfg(feature = "mojang-auth")]
     #[error("Unknown Status Code {0}")]
     UnknownStatusCode(StatusCode),
 }
@@ -57,9 +62,11 @@ pub enum TextureError {
     JSONError(String),
 }
 
+#[cfg(feature = "mojang-auth")]
 const MAX_RETRIES: u32 = 3;
 
 /// Authenticates a player with the configured session server.
+#[cfg(feature = "mojang-auth")]
 pub async fn mojang_authenticate(
     username: &str,
     server_hash: &str,
@@ -89,6 +96,7 @@ pub async fn mojang_authenticate(
     Err(last_error)
 }
 
+#[cfg(feature = "mojang-auth")]
 fn build_auth_url(
     auth_server: Option<&str>,
     username: &str,
@@ -215,6 +223,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mojang-auth")]
     fn auth_url_defaults_to_mojang_session_server() {
         let url = build_auth_url(None, "Steve", "abc123").expect("auth URL builds");
 
@@ -225,6 +234,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mojang-auth")]
     fn auth_url_uses_configured_endpoint() {
         let url = build_auth_url(
             Some("https://auth.example.com/session/minecraft/hasJoined"),

@@ -2,6 +2,8 @@ use glam::DVec3;
 use simdnbt::owned::{NbtCompound, NbtTag};
 use std::ptr;
 use std::thread;
+#[cfg(feature = "mojang-services")]
+use std::time::Instant;
 use std::{
     cell::Cell,
     env::temp_dir,
@@ -35,11 +37,12 @@ use steel_utils::{codec::VarInt, serial::ReadFrom, text::DisplayResolutor};
 use text_components::TextComponent;
 use tokio::{
     fs,
-    net::TcpListener,
     runtime::{Builder, Runtime},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::sleep,
 };
+#[cfg(feature = "mojang-services")]
+use tokio::{net::TcpListener, time::timeout};
 use uuid::Uuid;
 
 use crate::behavior::init_behaviors;
@@ -76,6 +79,7 @@ use super::known_players::{
     KnownPlayerSaveStep, UncachedPlayerTarget, classify_uncached_player_target, direct_uuid_profile,
 };
 use super::player_admission::{PendingPlayerJoin, PlayerAdmissionState};
+#[cfg(feature = "mojang-services")]
 use super::service_keys::CONNECT_TIMEOUT as SERVICE_KEY_CONNECT_TIMEOUT;
 use super::{
     CancellationToken, ChunkSender, CommandRequest, DomainPlayerData, DomainPlayerState,
@@ -1816,8 +1820,9 @@ fn command_gameplay_availability_tracks_exact_domain_residence() {
             let owner = match request {
                 CommandRequest::Execute { owner, .. }
                 | CommandRequest::Chat { owner, .. }
-                | CommandRequest::ChatSessionUpdate { owner, .. }
                 | CommandRequest::Suggestions { owner, .. } => owner,
+                #[cfg(feature = "secure-chat")]
+                CommandRequest::ChatSessionUpdate { owner, .. } => owner,
             };
             assert!(
                 !owner.is_current(&server),
@@ -4645,6 +4650,7 @@ fn a_second_server_bootstraps_in_the_same_process() {
 /// reads the keys with no online-mode gate, as vanilla does, so an offline server that
 /// never fetched them would drop every chat session a player sends.
 #[test]
+#[cfg(feature = "mojang-services")]
 fn offline_startup_still_requests_the_services_keys() {
     with_server_runtime(|runtime| {
         runtime.block_on(async {

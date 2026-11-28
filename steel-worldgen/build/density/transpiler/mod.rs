@@ -85,12 +85,13 @@ pub fn transpile(input: &TranspilerInput) -> TokenStream {
     // Phase 1: Analyze the graph
     ctx.analyze(input);
 
-    // Phase 2: Generate code
-    let noises_struct = ctx.gen_noises_struct();
-    let noises_impl = ctx.gen_noises_impl();
+    // Phase 2: Generate code. The noises struct comes last because it holds
+    // the derived values the other functions register.
     let named_fns = ctx.gen_named_functions(input);
     let column_cache = ctx.gen_column_cache(input);
     let router_fns = ctx.gen_router_functions(input);
+    let noises_struct = ctx.gen_noises_struct();
+    let noises_impl = ctx.gen_noises_impl();
 
     // Imports are emitted here so each dimension's output is self-contained
     // when wrapped in a module by the caller.

@@ -15,7 +15,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
-use steel_core::bootstrap::init_globals;
+use steel_core::bootstrap::init_globals as init_registries;
 use steel_core::chunk::Chunk;
 use steel_core::chunk::chunk_generation_task::StaticCache2D;
 use steel_core::chunk::chunk_holder::ChunkHolder;
@@ -167,9 +167,26 @@ fn sample_chunk_biomes(
     }
 }
 
+/// Loads the vanilla registries and the worldgen data.
+fn init_globals() {
+    init_registries();
+    init_worldgen_data();
+}
+
+/// With `external-worldgen-data`, installs the worldgen data the generated
+/// code reads at runtime. With `external-structure-data`, installs the
+/// structure template files.
+fn init_worldgen_data() {
+    #[cfg(feature = "external-worldgen-data")]
+    steel_worldgen::data::install_for_tests();
+    #[cfg(feature = "external-structure-data")]
+    steel_registry::structure_data::install_for_tests();
+}
+
 // ── Biome benchmarks ────────────────────────────────────────────────────────
 
 fn bench_overworld_biome(c: &mut Criterion) {
+    init_worldgen_data();
     let dim = &vanilla_dimension_types::OVERWORLD;
     let source = BiomeSourceKind::overworld(0);
     c.bench_function("overworld_biome", |b| {
@@ -187,6 +204,7 @@ fn bench_overworld_biome(c: &mut Criterion) {
 }
 
 fn bench_nether_biome(c: &mut Criterion) {
+    init_worldgen_data();
     let dim = &vanilla_dimension_types::THE_NETHER;
     let source = BiomeSourceKind::nether(0);
     c.bench_function("nether_biome", |b| {
@@ -204,6 +222,7 @@ fn bench_nether_biome(c: &mut Criterion) {
 }
 
 fn bench_end_biome(c: &mut Criterion) {
+    init_worldgen_data();
     let dim = &vanilla_dimension_types::THE_END;
     let source = BiomeSourceKind::end(0);
     c.bench_function("end_biome", |b| {

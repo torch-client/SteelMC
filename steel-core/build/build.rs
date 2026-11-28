@@ -36,10 +36,18 @@ pub fn main() {
 
     let loot_dir = format!("{manifest_dir}/src/loot/generated");
     fs::create_dir_all(&loot_dir).unwrap_or_else(|e| panic!("{loot_dir}: {e}"));
-    write_if_changed(
-        format!("{loot_dir}/tables.rs"),
-        loot_tables::build().to_string(),
-    );
+    let loot_tables_path = format!("{loot_dir}/tables.rs");
+    if datapack_is_current() {
+        write_if_changed(&loot_tables_path, loot_tables::build().to_string());
+    } else {
+        assert!(
+            Path::new(&loot_tables_path).is_file(),
+            "The Minecraft datapack in steel-utils/build_assets is missing or outdated, and \
+             {loot_tables_path} generated from it is missing too. Either enable the \
+             `fetch-server-jar` feature, or set STEEL_SERVER_JAR to the path of the server jar."
+        );
+        println!("cargo:rerun-if-changed=../steel-utils/build_assets");
+    }
 
     let classes_json = fs::read_to_string(format!("{manifest_dir}/build/classes.json"))
         .expect("Failed to read classes.json");
@@ -133,6 +141,15 @@ fn to_item_ident(name: &str) -> Ident {
 #[must_use]
 pub fn to_block_ident(name: &str) -> Ident {
     Ident::new(&name.to_shouty_snake_case(), Span::call_site())
+}
+
+fn datapack_is_current() -> bool {
+    let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION not set");
+    let Some((_, target)) = version.split_once("+mc") else {
+        panic!("CARGO_PKG_VERSION does not contain +mc suffix: {version}");
+    };
+    fs::read_to_string("../steel-utils/build_assets/builtin_datapacks/minecraft/.version")
+        .is_ok_and(|current| current.trim() == target)
 }
 
 fn write_if_changed(path: impl AsRef<Path>, content: String) {

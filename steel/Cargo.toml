@@ -7,9 +7,9 @@ authors.workspace = true
 
 [dependencies]
 # Internal crates
-steel-core.workspace = true
-steel-login.workspace = true
-steel-utils.workspace = true
+steel-core = { workspace = true, features = ["default"] }
+steel-login = { workspace = true, features = ["default"] }
+steel-utils = { workspace = true, features = ["default"] }
 
 # Async runtime
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "io-std", "fs", "signal"] }

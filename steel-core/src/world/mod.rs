@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use crate::chunk::chunk_ticket_storage::ChunkTicketStorage;
+use crate::chunk::chunk_ticket_storage::{ChunkTicketStorage, PersistentChunkTickets};
 use crate::chunk::full_chunk::{FullChunkBlockSetResult, FullChunkRef};
 use crate::chunk::gameplay_chunk_lookup_cache::GameplayChunkLookupCacheScope;
 use crate::chunk::light::{
@@ -25,7 +25,11 @@ use crate::world::game_event::{
     GameEventContext, GameEventDispatcher, GameEventListenerCount, GameEventListenerStorage,
     SharedGameEventListener,
 };
-use crate::{chunk::chunk_map::ChunkMapGameTickTimings, world::weather::Weather};
+use crate::level_data::LevelDataSave;
+use crate::{
+    chunk::chunk_map::{ChunkAutosave, ChunkMapGameTickTimings},
+    world::weather::Weather,
+};
 use steel_utils::saved_data::{SavedDataManager, names as saved_data_names};
 
 use glam::DVec3;
@@ -246,6 +250,13 @@ pub struct WorldConfig {
     pub default_gamemode: GameType,
     /// Difficulty used when creating new level data.
     pub difficulty: Difficulty,
+}
+
+/// One world's data captured by `World::prepare_autosave`, waiting to be written.
+pub(crate) struct WorldAutosave {
+    level_data: Option<LevelDataSave>,
+    chunk_tickets: PersistentChunkTickets,
+    chunks: Vec<ChunkAutosave>,
 }
 
 /// A struct that represents a world.
@@ -511,6 +522,49 @@ impl World {
         match self.save_all_chunks().await {
             Ok(count) => *total_saved += count,
             Err(e) => log::error!("Failed to save world chunks: {e}"),
+        }
+    }
+
+    /// Snapshots everything a periodic autosave writes for this world: level
+    /// data, chunk tickets and changed chunks. Call it between game ticks; the
+    /// result is written by `write_autosave` without blocking ticks.
+    pub(crate) fn prepare_autosave(&self) -> WorldAutosave {
+        self.sync_world_border_to_level_data();
+        let level_data = self.level_data.write().take_save().unwrap_or_else(|e| {
+            log::error!("Failed to serialize world {} level data: {e}", self.key);
+            None
+        });
+        WorldAutosave {
+            level_data,
+            chunk_tickets: self.chunk_map.persistent_chunk_tickets(),
+            chunks: self.chunk_map.prepare_autosave(),
+        }
+    }
+
+    /// Writes a snapshot from `prepare_autosave`. Returns the number of chunks
+    /// written. Parts that fail are logged and retried by the next save.
+    pub(crate) async fn write_autosave(&self, save: WorldAutosave) -> usize {
+        if let Some(level_data) = save.level_data
+            && let Err(e) = level_data.write().await
+        {
+            log::error!("Failed to autosave world {} level data: {e}", self.key);
+            self.level_data.write().mark_dirty();
+        }
+
+        if let Err(e) = self
+            .saved_data
+            .save(saved_data_names::CHUNK_TICKETS, &save.chunk_tickets)
+            .await
+        {
+            log::error!("Failed to autosave world {} chunk ticket data: {e}", self.key);
+        }
+
+        match self.chunk_map.write_autosave(save.chunks).await {
+            Ok(count) => count,
+            Err(e) => {
+                log::error!("Failed to autosave world {} region headers: {e}", self.key);
+                0
+            }
         }
     }
 

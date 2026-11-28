@@ -5,7 +5,9 @@
 
 use std::fs;
 
-use crate::generator_functions::{generate_sound_event_ref, generate_text_component};
+use crate::generator_functions::{
+    generate_sound_event_ref, generate_text_component, sorted_dir_entries,
+};
 use crate::shared_structs::TextComponentJson;
 use heck::ToShoutySnakeCase;
 use proc_macro2::{Ident, Span, TokenStream};
@@ -27,9 +29,7 @@ pub(crate) fn build() -> TokenStream {
     let mut instruments = Vec::new();
 
     // Read all instrument JSON files
-    for entry in fs::read_dir(instrument_dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
+    for path in sorted_dir_entries(instrument_dir) {
 
         if path.extension().and_then(|s| s.to_str()) == Some("json") {
             let instrument_name = path.file_stem().unwrap().to_str().unwrap().to_string();

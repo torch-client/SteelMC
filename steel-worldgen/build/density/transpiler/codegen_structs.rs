@@ -8,6 +8,7 @@ use quote::{format_ident, quote};
 
 use super::TranspilerInput;
 use super::context::TranspileContext;
+use crate::data;
 use super::naming::{
     grid_field_ident, named_fn_field_ident, named_fn_ident, noise_field_ident,
     router_cache_field_ident, router_compute_fn_ident, router_grid_field_ident,
@@ -34,6 +35,16 @@ impl TranspileContext {
             None
         };
 
+        let data_fields = data::active().then(|| {
+            let derived_count = Literal::usize_unsuffixed(self.derived.len());
+            quote! {
+                /// Datapack numbers, copied from the installed worldgen data.
+                pub slots: steel_worldgen::data::Slots,
+                /// Values derived from `slots`, see `derived_values`.
+                pub derived: [f32; #derived_count],
+            }
+        });
+
         let noises = &self.noises_ident;
         quote! {
             /// All noise generators needed by this dimension's density functions.
@@ -43,6 +54,7 @@ impl TranspileContext {
                 #(#fields,)*
                 #blended_field
                 #end_islands_field
+                #data_fields
             }
         }
     }
@@ -88,12 +100,26 @@ impl TranspileContext {
             })
             .collect();
 
+        let external = data::active();
         let blended_init = self.blended_noise_config.as_ref().map(|bn| {
-            let xz_scale = Literal::f64_unsuffixed(bn.xz_scale);
-            let y_scale = Literal::f64_unsuffixed(bn.y_scale);
-            let xz_factor = Literal::f64_unsuffixed(bn.xz_factor);
-            let y_factor = Literal::f64_unsuffixed(bn.y_factor);
-            let smear = Literal::f64_unsuffixed(bn.smear_scale_multiplier);
+            let [xz_scale, y_scale, xz_factor, y_factor, smear] = if external {
+                [0_usize, 1, 2, 3, 4].map(|i| {
+                    let i = Literal::usize_unsuffixed(i);
+                    quote! { blended_noise_parameters[#i] }
+                })
+            } else {
+                [
+                    bn.xz_scale,
+                    bn.y_scale,
+                    bn.xz_factor,
+                    bn.y_factor,
+                    bn.smear_scale_multiplier,
+                ]
+                .map(|value| {
+                    let lit = Literal::f64_unsuffixed(value);
+                    quote! { #lit }
+                })
+            };
 
             if legacy {
                 // Vanilla's RandomState uses LegacyRandom(seed) directly for BlendedNoise
@@ -134,6 +160,9 @@ impl TranspileContext {
         };
 
         let noises = &self.noises_ident;
+        if external {
+            return self.gen_noises_impl_external(&field_inits, blended_init, end_islands_init);
+        }
         quote! {
             impl #noises {
                 /// Create all noise generators from a world seed, positional splitter, and noise parameters.
@@ -149,6 +178,76 @@ impl TranspileContext {
                         #end_islands_init
                     }
                 }
+            }
+        }
+    }
+
+    /// `create` and its helpers when datapack numbers come from the
+    /// installed worldgen data.
+    fn gen_noises_impl_external(
+        &self,
+        field_inits: &[TokenStream],
+        blended_init: Option<TokenStream>,
+        end_islands_init: Option<TokenStream>,
+    ) -> TokenStream {
+        let slots = quote! { slots };
+        let derived_count = Literal::usize_unsuffixed(self.derived.len());
+        let derived = &self.derived;
+        let blended = self.blended_noise_config.as_ref().map(|bn| {
+            let values = [
+                bn.xz_scale,
+                bn.y_scale,
+                bn.xz_factor,
+                bn.y_factor,
+                bn.smear_scale_multiplier,
+            ]
+            .map(|value| data::f64_lit(&slots, value));
+            quote! {
+                /// `old_blended_noise` parameters: xz scale, y scale, xz factor,
+                /// y factor, smear scale multiplier.
+                #[must_use]
+                pub fn blended_noise_parameters(slots: &steel_worldgen::data::Slots) -> [f64; 5] {
+                    [#(#values),*]
+                }
+            }
+        });
+        let blended_parameters = blended.as_ref().map(|_| {
+            quote! { let blended_noise_parameters = Self::blended_noise_parameters(slots); }
+        });
+
+        let noises = &self.noises_ident;
+        quote! {
+            impl #noises {
+                /// Create all noise generators from a world seed, positional splitter, and noise parameters.
+                ///
+                /// # Panics
+                /// If `steel_worldgen::data::install` has not been called.
+                pub fn create(
+                    seed: u64,
+                    splitter: &RandomSplitter,
+                    params: &rustc_hash::FxHashMap<String, steel_worldgen::density::NoiseParameters>,
+                ) -> Self {
+                    let _ = seed; // Suppress unused warning when EndIslands is not used
+                    let slots = steel_worldgen::data::slots();
+                    #blended_parameters
+                    Self {
+                        #(#field_inits,)*
+                        #blended_init
+                        #end_islands_init
+                        slots: *slots,
+                        derived: Self::derived_values(slots),
+                    }
+                }
+
+                /// Values derived from datapack numbers (static bounds used to
+                /// skip branches), computed from `slots`.
+                #[must_use]
+                pub fn derived_values(slots: &steel_worldgen::data::Slots) -> [f32; #derived_count] {
+                    let _ = slots;
+                    [#(#derived),*]
+                }
+
+                #blended
             }
         }
     }
@@ -335,7 +434,7 @@ impl TranspileContext {
             .map(|(idx, noise_id, xz_scale)| {
                 let field = format_ident!("inline_noise_{}", idx);
                 let noise_field = noise_field_ident(noise_id);
-                let scale = Literal::f64_unsuffixed(*xz_scale);
+                let scale = self.f64_lit(*xz_scale);
                 quote! {
                     self.#field = noises.#noise_field.get_value_xz(x * #scale, z * #scale);
                 }

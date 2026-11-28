@@ -2,9 +2,14 @@
 //!
 //! Groups the fields related to secure chat: message counters, signature cache,
 //! message validator, chat session, and message chain.
+//!
+//! Without the `secure-chat` feature there are no chat sessions or message chains:
+//! session updates are ignored and player chat is relayed unsigned.
 
+#[cfg(feature = "secure-chat")]
 pub mod message_chain;
 mod message_validator;
+#[cfg(feature = "secure-chat")]
 pub mod profile_key;
 mod signature_cache;
 
@@ -18,19 +23,26 @@ use crate::player::Player;
 use crate::player::spam_throttler::TickThrottler;
 use crate::server::Server;
 use log::warn;
+#[cfg(feature = "secure-chat")]
 use message_chain::SignedMessageChain;
+#[cfg(feature = "secure-chat")]
 use profile_key::RemoteChatSession;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+#[cfg(feature = "secure-chat")]
+use std::time::Duration;
+use std::time::SystemTime;
+#[cfg(feature = "secure-chat")]
 use steel_crypto::{SignatureValidator, public_key_from_bytes};
 use steel_protocol::packets::common::ChatVisibility;
 use steel_protocol::packets::game::{
-    CDisguisedChat, CPlayerChat, CPlayerInfoUpdate, CSystemChat, ChatTypeBound,
+    CDisguisedChat, CPlayerChat, CSystemChat, ChatTypeBound,
     LastSeenMessagesUpdate, MessageSignature, SChat, SChatAck, SChatCommand, SChatCommandSigned,
     SChatSessionUpdate,
 };
+#[cfg(feature = "secure-chat")]
+use steel_protocol::packets::game::CPlayerInfoUpdate;
 use steel_utils::TICKS_PER_SECOND;
 use steel_utils::text::DisplayResolutor;
 use steel_utils::translations;
@@ -47,6 +59,7 @@ use text_components::format::{Color, Format};
 use text_components::interactivity::Interactivity;
 use uuid::Uuid;
 
+#[cfg(feature = "secure-chat")]
 const MESSAGE_EXPIRES_AFTER_SERVER: Duration = Duration::from_mins(5);
 const TRACKED_MESSAGE_DISCONNECT_THRESHOLD: usize = 4096;
 const SPAM_INCREMENT: i32 = 20;
@@ -66,13 +79,16 @@ pub struct ChatState {
     /// Validator for client acknowledgements of messages we've sent.
     pub message_validator: LastSeenMessagesValidator,
     /// Remote chat session containing the player's public key (if signed chat is enabled).
+    #[cfg(feature = "secure-chat")]
     pub chat_session: Option<RemoteChatSession>,
     /// Message chain state for tracking signed message sequence.
+    #[cfg(feature = "secure-chat")]
     pub message_chain: Option<SignedMessageChain>,
     chat_spam_throttler: TickThrottler,
     command_spam_throttler: TickThrottler,
 }
 
+#[cfg(feature = "secure-chat")]
 enum ChatSessionUpdateOutcome {
     Unchanged,
     MissingServiceKeys,
@@ -81,6 +97,7 @@ enum ChatSessionUpdateOutcome {
     Invalid(profile_key::ValidationError),
 }
 
+#[cfg(feature = "secure-chat")]
 fn validate_chat_session_update(
     old_profile_key: Option<&profile_key::ProfilePublicKeyData>,
     new_session: profile_key::RemoteChatSessionData,
@@ -120,7 +137,9 @@ impl ChatState {
             messages_received: 0,
             signature_cache: MessageCache::new(),
             message_validator: LastSeenMessagesValidator::new(),
+            #[cfg(feature = "secure-chat")]
             chat_session: None,
+            #[cfg(feature = "secure-chat")]
             message_chain: None,
             chat_spam_throttler: TickThrottler::new(
                 SPAM_INCREMENT,
@@ -293,14 +312,16 @@ impl OutgoingChatMessage {
             };
         };
 
-        if argument.signature.is_some()
-            && player
-                .chat()
-                .lock()
-                .chat_session
-                .as_ref()
-                .is_none_or(|active| active.session_id != context.session_id)
-        {
+        #[cfg(feature = "secure-chat")]
+        let session_mismatch = player
+            .chat()
+            .lock()
+            .chat_session
+            .as_ref()
+            .is_none_or(|active| active.session_id != context.session_id);
+        #[cfg(not(feature = "secure-chat"))]
+        let session_mismatch = true;
+        if argument.signature.is_some() && session_mismatch {
             return Self::Disguised {
                 content: Box::new(message),
             };
@@ -375,6 +396,7 @@ impl Player {
     }
 
     /// Verify signature, advance chain, and handle breaking on error
+    #[cfg(feature = "secure-chat")]
     fn verify_and_advance_chain(
         chain: &mut Option<SignedMessageChain>,
         session: &RemoteChatSession,
@@ -461,6 +483,7 @@ impl Player {
         self.send_message(&message.color(Color::Red));
     }
 
+    #[cfg(feature = "secure-chat")]
     fn verify_chat_signature(
         &self,
         packet: &SChat,
@@ -523,8 +546,15 @@ impl Player {
         }
 
         self.reset_last_action_time();
+        #[cfg(feature = "secure-chat")]
+        let verified = self.verify_chat_signature(&packet, &last_seen);
+        #[cfg(not(feature = "secure-chat"))]
+        let verified: Result<Option<std::convert::Infallible>, ChatValidationError> = Ok(None);
         let (sender_index, signature, timestamp, salt, last_seen) =
-            match self.verify_chat_signature(&packet, &last_seen) {
+            match verified {
+                #[cfg(not(feature = "secure-chat"))]
+                Ok(Some(never)) => match never {},
+                #[cfg(feature = "secure-chat")]
                 Ok(Some(link)) => (
                     link.index,
                     packet.signature,
@@ -589,6 +619,7 @@ impl Player {
     /// Updates the player's chat session and initializes the message chain.
     ///
     /// This should be called when receiving a `ChatSessionUpdate` packet from the client.
+    #[cfg(feature = "secure-chat")]
     pub fn set_chat_session(&self, session: RemoteChatSession) {
         let chain = SignedMessageChain::new(self.gameprofile.id(), session.session_id);
 
@@ -625,11 +656,13 @@ impl Player {
     }
 
     /// Gets a reference to the player's chat session if present
+    #[cfg(feature = "secure-chat")]
     pub fn chat_session(&self) -> Option<RemoteChatSession> {
         self.chat().lock().chat_session.clone()
     }
 
     /// Checks if the player has a valid chat session
+    #[cfg(feature = "secure-chat")]
     pub fn has_chat_session(&self) -> bool {
         self.chat().lock().chat_session.is_some()
     }
@@ -637,6 +670,7 @@ impl Player {
     /// Handles a chat session update packet from the client.
     ///
     /// This validates the player's profile key and initializes signed chat if valid.
+    #[cfg(feature = "secure-chat")]
     pub fn handle_chat_session_update(self: &Arc<Self>, packet: SChatSessionUpdate) {
         log::info!(
             "Player {} sent chat session update",
@@ -702,6 +736,64 @@ impl Player {
                 );
             }
         }
+    }
+
+    /// Ignores a chat session update: without the `secure-chat` feature chat stays unsigned.
+    #[cfg(not(feature = "secure-chat"))]
+    pub fn handle_chat_session_update(self: &Arc<Self>, _packet: SChatSessionUpdate) {
+        log::debug!(
+            "Ignoring chat session update from {}: signed chat is not compiled in",
+            self.gameprofile.name()
+        );
+    }
+
+    #[cfg(not(feature = "secure-chat"))]
+    fn verify_command_signatures(
+        &self,
+        packet: &SChatCommandSigned,
+        required_signed_args: &[(String, &str)],
+        _last_seen: LastSeen,
+    ) -> Result<Option<CommandSigningContext>, ChatValidationError> {
+        if required_signed_args.is_empty() && packet.argument_signatures.is_empty() {
+            return Ok(None);
+        }
+
+        let sent = |name: &str| {
+            packet.argument_signatures.is_empty()
+                || packet
+                    .argument_signatures
+                    .iter()
+                    .any(|entry| entry.name == name)
+        };
+        if packet.argument_signatures.iter().any(|entry| {
+            !required_signed_args
+                .iter()
+                .any(|(name, _)| name == &entry.name)
+        }) || required_signed_args.iter().any(|(name, _)| !sent(name.as_str()))
+        {
+            return Err(ChatValidationError::InvalidCommandSignature);
+        }
+
+        let verified_args = required_signed_args
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().into(),
+                    SignedArgument {
+                        index: 0,
+                        content: (*value).into(),
+                        signature: None,
+                    },
+                )
+            })
+            .collect();
+        Ok(Some(CommandSigningContext {
+            session_id: Uuid::nil(),
+            timestamp: profile_key::system_time_to_millis(SystemTime::now()),
+            salt: 0,
+            argument_signatures: verified_args,
+            last_seen: LastSeen::default(),
+        }))
     }
 
     /// Handles a chat acknowledgment packet from the client.
@@ -771,6 +863,7 @@ impl Player {
         self.queue_chat_command(server, packet.command, None);
     }
 
+    #[cfg(feature = "secure-chat")]
     fn verify_command_signatures(
         &self,
         packet: &SChatCommandSigned,
@@ -933,7 +1026,22 @@ impl Player {
     }
 }
 
-#[cfg(test)]
+#[cfg(not(feature = "secure-chat"))]
+mod profile_key {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub(super) fn system_time_to_millis(time: SystemTime) -> i64 {
+        match time.duration_since(UNIX_EPOCH) {
+            Ok(duration) => i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
+            Err(error) => match i64::try_from(error.duration().as_millis()) {
+                Ok(millis) => millis.saturating_neg(),
+                Err(_) => i64::MIN,
+            },
+        }
+    }
+}
+
+#[cfg(all(test, feature = "secure-chat"))]
 mod tests {
     use super::super::Player;
     use crate::player::chat::{

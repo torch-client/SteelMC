@@ -23,17 +23,33 @@ pub mod surface_partial;
 /// utils
 pub mod utils;
 
+/// Worldgen datapack numbers read at runtime.
+#[cfg(feature = "external-worldgen-data")]
+pub mod data;
+
+// With `external-worldgen-data` the build script writes to `generated_external/`
+// so builds with and without the feature never overwrite each other.
+
 #[expect(warnings)]
 #[rustfmt::skip]
-#[path = "generated/vanilla_multi_noise.rs"]
+#[cfg_attr(not(feature = "external-worldgen-data"), path = "generated/vanilla_multi_noise.rs")]
+#[cfg_attr(feature = "external-worldgen-data", path = "generated_external/vanilla_multi_noise.rs")]
 pub mod multi_noise;
 
 #[expect(warnings)]
 #[rustfmt::skip]
-#[path = "generated/vanilla_noise_parameters.rs"]
+#[cfg_attr(not(feature = "external-worldgen-data"), path = "generated/vanilla_noise_parameters.rs")]
+#[cfg_attr(feature = "external-worldgen-data", path = "generated_external/vanilla_noise_parameters.rs")]
 pub mod noise_parameters;
 
 #[expect(warnings)]
 #[rustfmt::skip]
-#[path = "generated/vanilla_density_functions/mod.rs"]
+#[cfg_attr(
+    not(feature = "external-worldgen-data"),
+    path = "generated/vanilla_density_functions/mod.rs"
+)]
+#[cfg_attr(
+    feature = "external-worldgen-data",
+    path = "generated_external/vanilla_density_functions/mod.rs"
+)]
 pub mod density_functions;

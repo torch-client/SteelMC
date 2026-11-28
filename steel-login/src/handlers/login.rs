@@ -1,19 +1,28 @@
 //! Login state packet handlers.
 
+#[cfg(feature = "mojang-auth")]
 use sha1::Sha1;
+#[cfg(feature = "mojang-auth")]
 use sha2::Digest;
 use steel_core::{player::GameProfile, server::DuplicatePlayerWaitError};
+#[cfg(feature = "encryption")]
 use steel_crypto::key_store::{DecryptError, KeyStore};
+#[cfg(feature = "encryption")]
+use steel_protocol::packets::login::CHello;
 use steel_protocol::{
-    packets::login::{CHello, CLoginCompression, CLoginFinished, SHello, SKey},
+    packets::login::{CLoginCompression, CLoginFinished, SHello, SKey},
     utils::ConnectionProtocol,
 };
 use steel_utils::translations;
 use text_components::TextComponent;
 
+#[cfg(feature = "mojang-auth")]
+use crate::{AuthError, mojang_authenticate, signed_bytes_be_to_hex};
+#[cfg(feature = "encryption")]
+use crate::tcp_client::ConnectionUpdate;
 use crate::{
-    AuthError, is_valid_player_name, mojang_authenticate, offline_uuid, signed_bytes_be_to_hex,
-    tcp_client::{ConnectionAction, ConnectionUpdate, JavaTcpClient},
+    is_valid_player_name, offline_uuid,
+    tcp_client::{ConnectionAction, JavaTcpClient},
 };
 
 impl JavaTcpClient {
@@ -88,16 +97,24 @@ impl JavaTcpClient {
                 return self.reject_unexpected_packet(error).await;
             }
 
-            let challenge: [u8; 4] = rand::random();
-            self.challenge.store(challenge);
+            #[cfg(feature = "encryption")]
+            {
+                let challenge: [u8; 4] = rand::random();
+                self.challenge.store(challenge);
 
-            self.send_bare_packet_now(CHello::new(
-                String::new(),
-                &self.server.key_store.public_key_der,
-                challenge,
-                self.server.config.online_mode,
-            ))
-            .await;
+                self.send_bare_packet_now(CHello::new(
+                    String::new(),
+                    &self.server.key_store.public_key_der,
+                    challenge,
+                    self.server.config.online_mode,
+                ))
+                .await;
+            }
+            #[cfg(not(feature = "encryption"))]
+            {
+                log::error!("encryption is set, but steel-login was built without `encryption`");
+                self.kick("This server cannot encrypt the connection".into()).await;
+            }
             return ConnectionAction::none();
         }
 
@@ -113,6 +130,7 @@ impl JavaTcpClient {
     }
 
     /// Handles the key packet during the login state, used for encryption.
+    #[cfg(feature = "encryption")]
     pub(crate) async fn handle_key(&self, packet: SKey) -> ConnectionAction {
         let sequence_result = self.pre_play_state.lock().begin_authentication();
         let requested_username = match sequence_result {
@@ -142,43 +160,13 @@ impl JavaTcpClient {
         }
 
         let profile = if self.server.config.online_mode {
-            let server_hash = &Sha1::new()
-                .chain_update(secret_key)
-                .chain_update(&self.server.key_store.public_key_der)
-                .finalize();
-
-            let server_hash = signed_bytes_be_to_hex(server_hash);
-
-            match mojang_authenticate(
-                &requested_username,
-                &server_hash,
-                self.server.config.auth_server.as_deref(),
-            )
-            .await
-            {
-                Ok(profile) => profile,
-                Err(error) => {
-                    self.kick(match error {
-                        AuthError::FailedResponse => TextComponent::translated(
-                            translations::MULTIPLAYER_DISCONNECT_AUTHSERVERS_DOWN.msg(),
-                        ),
-                        AuthError::UnverifiedUsername => TextComponent::translated(
-                            translations::MULTIPLAYER_DISCONNECT_UNVERIFIED_USERNAME.msg(),
-                        ),
-                        AuthError::InvalidAuthServer(auth_server) => {
-                            log::error!(
-                                "Invalid authentication server URL configured: {auth_server}"
-                            );
-                            TextComponent::translated(
-                                translations::MULTIPLAYER_DISCONNECT_AUTHSERVERS_DOWN.msg(),
-                            )
-                        }
-                        e => e.to_string().into(),
-                    })
-                    .await;
-                    return ConnectionAction::none();
-                }
-            }
+            let Some(profile) = self
+                .authenticate_online(&requested_username, secret_key)
+                .await
+            else {
+                return ConnectionAction::none();
+            };
+            profile
         } else {
             let Ok(profile) = GameProfile::new(
                 offline_uuid(&requested_username),
@@ -198,6 +186,7 @@ impl JavaTcpClient {
     ///
     /// Every failure must get the same disconnect to avoid a padding oracle.
     /// Both are decrypted up front so rejections cost equal RSA work (not constant time).
+    #[cfg(feature = "encryption")]
     fn decrypt_shared_secret(
         key_store: &KeyStore,
         packet: &SKey,
@@ -211,6 +200,76 @@ impl JavaTcpClient {
         }
 
         secret_key?.try_into().map_err(|_| DecryptError)
+    }
+
+    /// Rejects the key packet: without the `encryption` feature no login gets past it.
+    #[cfg(not(feature = "encryption"))]
+    pub(crate) async fn handle_key(&self, _packet: SKey) -> ConnectionAction {
+        let sequence_result = self.pre_play_state.lock().begin_authentication();
+        if let Err(error) = sequence_result {
+            return self.reject_unexpected_packet(error).await;
+        }
+        self.kick("This server cannot encrypt the connection".into()).await;
+        ConnectionAction::none()
+    }
+
+    /// Verifies an online-mode login with the session server, kicking the client on failure.
+    #[cfg(feature = "mojang-auth")]
+    async fn authenticate_online(
+        &self,
+        requested_username: &str,
+        secret_key: [u8; 16],
+    ) -> Option<GameProfile> {
+        let server_hash = &Sha1::new()
+            .chain_update(secret_key)
+            .chain_update(&self.server.key_store.public_key_der)
+            .finalize();
+
+        let server_hash = signed_bytes_be_to_hex(server_hash);
+
+        match mojang_authenticate(
+            requested_username,
+            &server_hash,
+            self.server.config.auth_server.as_deref(),
+        )
+        .await
+        {
+            Ok(profile) => Some(profile),
+            Err(error) => {
+                self.kick(match error {
+                    AuthError::FailedResponse => TextComponent::translated(
+                        translations::MULTIPLAYER_DISCONNECT_AUTHSERVERS_DOWN.msg(),
+                    ),
+                    AuthError::UnverifiedUsername => TextComponent::translated(
+                        translations::MULTIPLAYER_DISCONNECT_UNVERIFIED_USERNAME.msg(),
+                    ),
+                    AuthError::InvalidAuthServer(auth_server) => {
+                        log::error!("Invalid authentication server URL configured: {auth_server}");
+                        TextComponent::translated(
+                            translations::MULTIPLAYER_DISCONNECT_AUTHSERVERS_DOWN.msg(),
+                        )
+                    }
+                    e => e.to_string().into(),
+                })
+                .await;
+                None
+            }
+        }
+    }
+
+    /// Refuses an online-mode login: this build has no session server client.
+    #[cfg(all(feature = "encryption", not(feature = "mojang-auth")))]
+    async fn authenticate_online(
+        &self,
+        _requested_username: &str,
+        _secret_key: [u8; 16],
+    ) -> Option<GameProfile> {
+        log::error!("online_mode is set, but steel-login was built without `mojang-auth`");
+        self.kick(TextComponent::translated(
+            translations::MULTIPLAYER_DISCONNECT_AUTHSERVERS_DOWN.msg(),
+        ))
+        .await;
+        None
     }
 
     /// Negotiates packet compression before the successful login response.
@@ -258,7 +317,7 @@ impl JavaTcpClient {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "encryption"))]
 mod tests {
     use rsa::Pkcs1v15Encrypt;
 

@@ -10,8 +10,28 @@ use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use steel_utils::Identifier;
+
+/// The entries of `dir`, sorted by file name.
+///
+/// `fs::read_dir` returns entries in whatever order the filesystem keeps
+/// them, and the order of a generated registry becomes the numeric ids sent to
+/// clients. Vanilla loads these files through a map sorted by name, so the
+/// generated order follows the names too.
+pub fn sorted_dir_entries(dir: impl AsRef<Path>) -> Vec<PathBuf> {
+    let dir = dir.as_ref();
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", dir.display()))
+        .map(|entry| {
+            entry
+                .unwrap_or_else(|e| panic!("Failed to read an entry in {}: {e}", dir.display()))
+                .path()
+        })
+        .collect();
+    paths.sort();
+    paths
+}
 
 pub fn read_json_asset<T: serde::de::DeserializeOwned>(path: &str) -> T {
     println!("cargo:rerun-if-changed={path}");

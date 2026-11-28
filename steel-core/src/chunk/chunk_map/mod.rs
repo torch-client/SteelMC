@@ -80,6 +80,7 @@ mod generation_readiness;
 mod light_update_state;
 mod light_updates;
 mod persistence;
+pub(crate) use persistence::ChunkAutosave;
 mod player_tracking;
 #[cfg(feature = "region-generation")]
 mod region_generation;

@@ -8,6 +8,7 @@ use std::fs;
 
 use crate::generator_functions::{
     generate_identifier, generate_option, generate_sound_event_ref, generate_vec,
+    sorted_dir_entries,
 };
 use heck::ToShoutySnakeCase;
 use proc_macro2::{Ident, Span, TokenStream};
@@ -509,9 +510,7 @@ pub(crate) fn build() -> TokenStream {
     let mut biomes = Vec::new();
 
     // Read all biome JSON files
-    for entry in fs::read_dir(biome_dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
+    for path in sorted_dir_entries(biome_dir) {
 
         if path.extension().and_then(|s| s.to_str()) == Some("json") {
             let biome_name = path.file_stem().unwrap().to_str().unwrap().to_string();

@@ -5,6 +5,7 @@
 
 use std::fs;
 
+use crate::generator_functions::sorted_dir_entries;
 use heck::ToShoutySnakeCase;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
@@ -87,9 +88,7 @@ pub(crate) fn build() -> TokenStream {
     let mut damage_types = Vec::new();
 
     // Read all damage type JSON files
-    for entry in fs::read_dir(damage_type_dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
+    for path in sorted_dir_entries(damage_type_dir) {
 
         if path.extension().and_then(|s| s.to_str()) == Some("json") {
             let damage_type_name = path.file_stem().unwrap().to_str().unwrap().to_string();

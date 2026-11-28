@@ -5,6 +5,7 @@ use steel_utils::locks::SyncMutex;
 use crate::command::sender::{CommandExecutionOwner, CommandSuggestionKey};
 use crate::command::signing_context::CommandSigningContext;
 use crate::player::chat::OutgoingChatMessage;
+#[cfg(feature = "secure-chat")]
 use crate::player::chat::profile_key::RemoteChatSession;
 use crate::server::PlayerPacketTransition;
 
@@ -25,6 +26,7 @@ pub(crate) enum CommandRequest {
         owner: CommandExecutionOwner,
         message: OutgoingChatMessage,
     },
+    #[cfg(feature = "secure-chat")]
     ChatSessionUpdate {
         owner: CommandExecutionOwner,
         session: Box<RemoteChatSession>,
@@ -157,6 +159,7 @@ impl CommandRequestQueue {
             request @ (CommandRequest::Execute { .. } | CommandRequest::Chat { .. }) => {
                 queued.submit_execution(request)
             }
+            #[cfg(feature = "secure-chat")]
             request @ CommandRequest::ChatSessionUpdate { .. } => {
                 queued.executions.push_back(request);
 
@@ -185,9 +188,11 @@ impl CommandRequestQueue {
             .queued
             .lock()
             .pop_front_where(|request| match request {
-                CommandRequest::Execute { owner, .. }
-                | CommandRequest::Chat { owner, .. }
-                | CommandRequest::ChatSessionUpdate { owner, .. } => execution_allowed(owner),
+                CommandRequest::Execute { owner, .. } | CommandRequest::Chat { owner, .. } => {
+                    execution_allowed(owner)
+                }
+                #[cfg(feature = "secure-chat")]
+                CommandRequest::ChatSessionUpdate { owner, .. } => execution_allowed(owner),
                 CommandRequest::Suggestions { .. } => false,
             })?;
 

@@ -1,6 +1,10 @@
 use std::sync::{Arc, LazyLock};
 
 use rustc_hash::FxHashMap;
+#[cfg(feature = "external-structure-data")]
+use steel_registry::structure_data;
+#[cfg(not(feature = "external-structure-data"))]
+use steel_registry::vanilla_template_pools;
 use steel_utils::locks::SyncRwLock;
 use steel_utils::nbt::NbtValueInput as _;
 
@@ -10,6 +14,7 @@ use super::*;
 ///
 /// Bundled template NBT is immutable, so each template is decompressed and
 /// parsed at most once; every placement afterwards shares the parsed result.
+/// With `external-structure-data` the file is also read from disk only then.
 static VANILLA_TEMPLATE_CACHE: LazyLock<SyncRwLock<FxHashMap<Identifier, Arc<StructureTemplate>>>> =
     LazyLock::new(|| SyncRwLock::new(FxHashMap::default()));
 
@@ -24,8 +29,11 @@ impl StructureTemplate {
             return Ok(Arc::clone(template));
         }
 
+        #[cfg(not(feature = "external-structure-data"))]
         let bytes = vanilla_template_pools::vanilla_template_nbt_bytes(key)
             .ok_or_else(|| format!("vanilla structure template {key} is not bundled"))?;
+        #[cfg(feature = "external-structure-data")]
+        let bytes = &structure_data::read_template(key)?;
         let template = Arc::new(Self::load_gzip_nbt(registry, bytes, &key.to_string())?);
         cache.insert(key.clone(), Arc::clone(&template));
         Ok(template)

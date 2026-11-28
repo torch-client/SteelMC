@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::env;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use steel_utils::{ChunkPos, Identifier, SectionPos};
@@ -25,7 +26,8 @@ use std::sync::atomic::Ordering;
 const PREGEN_SIZE_ENV: &str = "PREGEN_SIZE";
 const WORLD_IDENTIFIER_ENV: &str = "WORLD_IDENTIFIER";
 const PREGEN_WINDOW_SIZE_ENV: &str = "PREGEN_WINDOW_SIZE";
-const VANILLA_PLAYER_SPAWN_SIZE_CHUNKS: i32 = 7;
+/// Side length of vanilla's player spawn area in chunks.
+pub const PLAYER_SPAWN_SIZE_CHUNKS: i32 = 7;
 const DEFAULT_PREGEN_WINDOW_SIZE: i32 = 32;
 const PREGEN_ACTIVE_WINDOWS: usize = 2;
 const PREGEN_UNLOAD_BACKPRESSURE_HIGH: usize = 8192;
@@ -34,6 +36,65 @@ const FULL_DEPENDENCY_RADIUS: i32 = GENERATION_PYRAMID
     .get_step_to(ChunkStatus::Full)
     .accumulated_dependencies
     .get_radius_of(ChunkStatus::Empty) as i32;
+
+/// Chunks generated so far for a spawn area, readable from any thread.
+#[derive(Debug)]
+pub struct SpawnProgress {
+    done: AtomicUsize,
+    total: AtomicUsize,
+    finished: AtomicBool,
+}
+
+impl SpawnProgress {
+    /// Creates a counter with nothing generated and no total yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            done: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+        }
+    }
+
+    /// Chunks at `Full` status, never above [`Self::total`].
+    #[must_use]
+    pub fn done(&self) -> usize {
+        self.done.load(AtomicOrdering::Relaxed).min(self.total())
+    }
+
+    /// Chunks in the area, 0 until generation starts.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.total.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Whether every chunk of the area reached `Full` status.
+    #[must_use]
+    pub fn finished(&self) -> bool {
+        self.finished.load(AtomicOrdering::Relaxed)
+    }
+
+    fn start(&self, total: usize) {
+        self.finished.store(false, AtomicOrdering::Relaxed);
+        self.done.store(0, AtomicOrdering::Relaxed);
+        self.total.store(total, AtomicOrdering::Relaxed);
+    }
+
+    fn set_done(&self, done: usize) {
+        self.done.store(done.min(self.total()), AtomicOrdering::Relaxed);
+    }
+
+    fn finish(&self) {
+        self.done.store(self.total(), AtomicOrdering::Relaxed);
+        self.finished.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
+impl Default for SpawnProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct PregenWindow {
@@ -202,6 +263,33 @@ impl Server {
                 return false;
             }
         };
+        self.prepare_spawn_area_sized(overworld, pregen_size, &SpawnProgress::new())
+            .await
+    }
+
+    /// Generates the overworld spawn area of `side_length` chunks (odd, > 0), reporting into
+    /// `progress`.
+    ///
+    /// `PREGEN_WINDOW_SIZE` applies as for [`Self::prepare_spawn_area`]. Returns false when
+    /// `side_length` is invalid or generation is cancelled.
+    pub async fn prepare_spawn_area_with(
+        &self,
+        side_length: i32,
+        progress: &SpawnProgress,
+    ) -> bool {
+        let Some(pregen_size) = spawn_area_size(side_length) else {
+            return false;
+        };
+        self.prepare_spawn_area_sized(self.overworld(), pregen_size, progress)
+            .await
+    }
+
+    async fn prepare_spawn_area_sized(
+        &self,
+        overworld: &Arc<World>,
+        pregen_size: PregenSize,
+        progress: &SpawnProgress,
+    ) -> bool {
         let window_size = match get_pregen_window_size() {
             Ok(window_size) => window_size,
             Err(error) => {
@@ -209,7 +297,7 @@ impl Server {
                 return false;
             }
         };
-        let center_chunk = if pregen_size.side_length > VANILLA_PLAYER_SPAWN_SIZE_CHUNKS {
+        let center_chunk = if pregen_size.side_length > PLAYER_SPAWN_SIZE_CHUNKS {
             ChunkPos::new(0, 0)
         } else {
             let spawn_pos = overworld.level_data.read().data().spawn_pos();
@@ -225,8 +313,20 @@ impl Server {
             pregen_size,
             window_size,
             &self.cancel_token,
+            progress,
         )
         .await
+    }
+}
+
+/// Validates a requested spawn area side length, logging why it is refused.
+fn spawn_area_size(side_length: i32) -> Option<PregenSize> {
+    match PregenSize::from_side_length(side_length) {
+        Ok(Some(size)) => Some(size),
+        Ok(None) | Err(_) => {
+            log::error!("Spawn area side length must be a positive odd number, got {side_length}");
+            None
+        }
     }
 }
 
@@ -301,6 +401,7 @@ async fn pregen_overworld(
     pregen_size: PregenSize,
     window_size: i32,
     cancel_token: &CancellationToken,
+    progress: &SpawnProgress,
 ) -> bool {
     let total_chunks = total_chunks(pregen_size.side_length);
 
@@ -318,8 +419,15 @@ async fn pregen_overworld(
 
     let elapsed = {
         let start = Instant::now();
-        let completed =
-            generate_pregen(world, center_chunk, pregen_size, window_size, cancel_token).await;
+        let completed = generate_pregen(
+            world,
+            center_chunk,
+            pregen_size,
+            window_size,
+            cancel_token,
+            progress,
+        )
+        .await;
         (start.elapsed(), completed)
     };
 
@@ -400,8 +508,10 @@ async fn generate_pregen(
     pregen_size: PregenSize,
     window_size: i32,
     cancel_token: &CancellationToken,
+    progress: &SpawnProgress,
 ) -> bool {
     let total_chunks = total_chunks(pregen_size.side_length);
+    progress.start(total_chunks);
     let mut pending_windows = build_pregen_windows(center_chunk, pregen_size.radius, window_size);
     let mut active_windows = Vec::with_capacity(PREGEN_ACTIVE_WINDOWS + 1);
     let mut last_report = Instant::now();
@@ -448,6 +558,13 @@ async fn generate_pregen(
                 active.counted = true;
             }
         }
+        let ready_in_active = active_windows
+            .iter()
+            .filter(|active| !active.counted)
+            .map(|active| active.ready_chunks)
+            .sum::<usize>();
+        let current_completed = (completed + ready_in_active).min(total_chunks);
+        progress.set_done(current_completed);
         if !unload_backpressure {
             fill_active_windows(world, &mut pending_windows, &mut active_windows);
         }
@@ -461,16 +578,10 @@ async fn generate_pregen(
             break;
         }
 
-        if pregen_size.side_length > VANILLA_PLAYER_SPAWN_SIZE_CHUNKS
+        if pregen_size.side_length > PLAYER_SPAWN_SIZE_CHUNKS
             && last_report.elapsed() >= Duration::from_secs(5)
         {
             let report_elapsed = last_report.elapsed().as_secs_f64();
-            let ready_in_active = active_windows
-                .iter()
-                .filter(|active| !active.counted)
-                .map(|active| active.ready_chunks)
-                .sum::<usize>();
-            let current_completed = (completed + ready_in_active).min(total_chunks);
             let elapsed = start.elapsed().as_secs_f64();
             let chunks_per_sec = if elapsed > 0.0 {
                 (current_completed.saturating_sub(last_completed)) as f64 / report_elapsed
@@ -501,6 +612,7 @@ async fn generate_pregen(
     }
 
     release_all_windows(world, &mut active_windows);
+    progress.finish();
     peak_unloading_chunks = peak_unloading_chunks.max(world.chunk_map.unloading_chunks.len());
     log::info!("Pregeneration peak unload backlog: {peak_unloading_chunks} chunks");
     true
@@ -618,6 +730,47 @@ mod tests {
     #[test]
     fn pregen_size_rejects_negative_side_lengths() {
         assert!(PregenSize::from_side_length(-1).is_err());
+    }
+
+    #[test]
+    fn spawn_area_size_accepts_only_positive_odd_side_lengths() {
+        assert_eq!(
+            spawn_area_size(PLAYER_SPAWN_SIZE_CHUNKS),
+            Some(PregenSize {
+                side_length: 7,
+                radius: 3,
+            })
+        );
+        assert_eq!(spawn_area_size(0), None);
+        assert_eq!(spawn_area_size(-7), None);
+        assert_eq!(spawn_area_size(8), None);
+    }
+
+    #[test]
+    fn spawn_progress_reports_nothing_before_start() {
+        let progress = SpawnProgress::default();
+        assert_eq!(progress.done(), 0);
+        assert_eq!(progress.total(), 0);
+        assert!(!progress.finished());
+    }
+
+    #[test]
+    fn spawn_progress_clamps_done_to_total() {
+        let progress = SpawnProgress::new();
+        progress.start(49);
+        progress.set_done(12);
+        assert_eq!(progress.done(), 12);
+        progress.set_done(60);
+        assert_eq!(progress.done(), 49);
+        assert!(!progress.finished());
+
+        progress.finish();
+        assert_eq!(progress.done(), 49);
+        assert!(progress.finished());
+
+        progress.start(9);
+        assert_eq!(progress.done(), 0);
+        assert!(!progress.finished());
     }
 
     #[test]

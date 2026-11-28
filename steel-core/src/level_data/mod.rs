@@ -395,6 +395,24 @@ impl LevelData {
     }
 }
 
+/// Serialized level data waiting to be written, from `LevelDataManager::take_save`.
+pub struct LevelDataSave {
+    path: PathBuf,
+    content: String,
+}
+
+impl LevelDataSave {
+    /// Writes the serialized level data to its file.
+    pub async fn write(self) -> io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        fs::write(&self.path, self.content).await?;
+        log::debug!("Saved level data to {}", self.path.display());
+        Ok(())
+    }
+}
+
 /// Manages level data persistence for a world.
 pub struct LevelDataManager {
     /// Path to the level.toml file.
@@ -546,17 +564,28 @@ impl LevelDataManager {
 
     /// Saves the level data to disk if it has been modified.
     pub async fn save(&mut self) -> io::Result<()> {
-        if !self.dirty {
+        let Some(save) = self.take_save()? else {
             return Ok(());
+        };
+        if let Err(error) = save.write().await {
+            self.dirty = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Serializes the level data if it has been modified and clears the dirty
+    /// flag, so the file can be written without holding this manager. If the
+    /// write fails, the caller must call `mark_dirty` so a later save retries.
+    pub fn take_save(&mut self) -> io::Result<Option<LevelDataSave>> {
+        if !self.dirty {
+            return Ok(None);
         }
 
         let Some(world_path) = &self.path else {
             self.dirty = false;
-            return Ok(());
+            return Ok(None);
         };
-        if let Some(parent) = world_path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
 
         self.data.game_time = self.primary_game_time.as_ref().map(|clock| clock.ticks());
 
@@ -565,11 +594,12 @@ impl LevelDataManager {
 
         let content = toml::to_string_pretty(&self.data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(world_path, content).await?;
+        let save = LevelDataSave {
+            path: world_path.clone(),
+            content,
+        };
         self.dirty = false;
-
-        log::debug!("Saved level data to {}", world_path.display());
-        Ok(())
+        Ok(Some(save))
     }
 
     /// Gets the seed.

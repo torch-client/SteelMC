@@ -8,7 +8,7 @@ description = "Flint testing framework integration for SteelMC"
 
 [dependencies]
 # Internal crates
-steel-core = { workspace = true, features = ["test-framework"] }
+steel-core = { workspace = true, features = ["default", "test-framework"] }
 steel-protocol.workspace = true
 steel-registry.workspace = true
 steel-utils.workspace = true

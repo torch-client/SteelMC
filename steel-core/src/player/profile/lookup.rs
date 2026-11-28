@@ -1,18 +1,29 @@
 //! Online player name-to-identity lookup.
+//!
+//! Only the error type exists without the `mojang-services` feature.
 
+#[cfg(feature = "mojang-services")]
 use reqwest::{StatusCode, Url};
+#[cfg(feature = "mojang-services")]
 use serde::Deserialize;
 use thiserror::Error;
+#[cfg(feature = "mojang-services")]
 use tokio::time::{Duration, sleep};
+#[cfg(feature = "mojang-services")]
 use uuid::Uuid;
 
+#[cfg(feature = "mojang-services")]
 use super::known_players::KnownPlayer;
 
+#[cfg(feature = "mojang-services")]
 const DEFAULT_PROFILE_SERVER: &str =
     "https://api.minecraftservices.com/minecraft/profile/lookup/name";
+#[cfg(feature = "mojang-services")]
 const MAX_PROFILE_LOOKUP_ATTEMPTS: usize = 3;
+#[cfg(feature = "mojang-services")]
 const PROFILE_LOOKUP_RETRY_DELAY: Duration = Duration::from_millis(750);
 /// Bounds every attempt so suspended administrative commands always release their ordering barrier.
+#[cfg(feature = "mojang-services")]
 const PROFILE_LOOKUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Failure while resolving a player identity through the configured profile service.
@@ -25,6 +36,7 @@ pub enum ProfileLookupError {
     #[error("Invalid profile server URL configured: {0}")]
     InvalidProfileServer(String),
     /// The request failed before a response was received.
+    #[cfg(feature = "mojang-services")]
     #[error("Profile lookup failed for {name}: {source}")]
     Request {
         /// Requested player name.
@@ -33,6 +45,7 @@ pub enum ProfileLookupError {
         source: reqwest::Error,
     },
     /// The service returned an unexpected status.
+    #[cfg(feature = "mojang-services")]
     #[error("Profile lookup service returned status {status} for {name}")]
     ServiceResponse {
         /// Requested player name.
@@ -50,6 +63,7 @@ pub enum ProfileLookupError {
     },
 }
 
+#[cfg(feature = "mojang-services")]
 #[derive(Deserialize)]
 struct ProfileLookupResponse {
     id: String,
@@ -59,6 +73,7 @@ struct ProfileLookupResponse {
 /// Resolves one online-mode profile through the configured service.
 ///
 /// The caller handles local caches, offline mode, and name validation first.
+#[cfg(feature = "mojang-services")]
 pub async fn lookup_online_profile(
     client: &reqwest::Client,
     profile_server: Option<&str>,
@@ -80,6 +95,7 @@ pub async fn lookup_online_profile(
     unreachable!("the profile lookup attempt range is non-empty")
 }
 
+#[cfg(feature = "mojang-services")]
 async fn lookup_online_profile_once(
     client: &reqwest::Client,
     url: &str,
@@ -108,6 +124,7 @@ async fn lookup_online_profile_once(
     }
 }
 
+#[cfg(feature = "mojang-services")]
 fn profile_lookup_url(
     profile_server: Option<&str>,
     normalized_name: &str,
@@ -117,6 +134,7 @@ fn profile_lookup_url(
     Url::parse(&endpoint).map_err(|_| ProfileLookupError::InvalidProfileServer(endpoint))
 }
 
+#[cfg(feature = "mojang-services")]
 async fn parse_profile_response(
     response: reqwest::Response,
     requested_name: &str,
@@ -136,7 +154,7 @@ async fn parse_profile_response(
     Ok(KnownPlayer::new(uuid, profile.name))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mojang-services"))]
 mod tests {
     use super::profile_lookup_url;
 

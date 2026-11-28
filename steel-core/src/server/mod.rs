@@ -5,11 +5,13 @@ pub mod jobs;
 mod packet_processor;
 mod perf;
 mod pregen;
+pub use pregen::{PLAYER_SPAWN_SIZE_CHUNKS, SpawnProgress};
 /// The registry cache for the server.
 pub mod registry_cache;
 /// Reloadable server resources.
 pub mod resources;
 mod run_loop;
+#[cfg(feature = "secure-chat")]
 mod service_keys;
 mod tick_overload;
 /// The tick rate manager for the server.
@@ -52,7 +54,9 @@ use crate::permission::{
     PermissionGroupsConfig, PermissionMetadataExpression, PermissionRuleExpression, PermissionSet,
     PermissionSubjectIndex, PermissionSubjectState,
 };
-use crate::player::chat::{OutgoingChatMessage, profile_key::RemoteChatSession};
+use crate::player::chat::OutgoingChatMessage;
+#[cfg(feature = "secure-chat")]
+use crate::player::chat::profile_key::RemoteChatSession;
 use crate::player::chunk_sender::{ChunkSender, EncodedChunk};
 use crate::player::connection::NetworkConnection;
 use crate::player::connection::ScheduledPlayPacket;
@@ -63,8 +67,10 @@ use crate::player::player_data_storage::{GlobalPlayerData, PlayerDataStorage};
 use crate::player::player_inventory::MenuRemovalStatus;
 use crate::player::{
     DomainResidenceToken, GameProfile, KnownPlayer, KnownPlayerNameLookup, KnownPlayers, Player,
-    ProfileLookupError, ResetReason, is_valid_player_name, lookup_online_profile, offline_uuid,
+    ProfileLookupError, ResetReason, is_valid_player_name, offline_uuid,
 };
+#[cfg(feature = "mojang-services")]
+use crate::player::lookup_online_profile;
 use crate::portal::{
     PortalKind, TeleportPostTransition, TeleportTransition, WorldChangeRequest, WorldSelection,
     end_gateway, end_portal, nether_portal,
@@ -75,6 +81,7 @@ use crate::server::jobs::{FnServerJob, ServerJobContext, ServerJobQueue};
 use crate::server::packet_processor::PacketProcessor;
 pub(crate) use crate::server::packet_processor::PlayerPacketTransition;
 use crate::server::registry_cache::RegistryCache;
+#[cfg(feature = "secure-chat")]
 use crate::server::service_keys::ServiceKeyStore;
 use crate::server::worlds::WorldMap;
 use crate::world::player_spawn_finder::{PlayerSpawnSearch, PlayerSpawnSearchPoll};
@@ -86,14 +93,17 @@ use glam::DVec3;
 use perf::PerfRecorder;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use rustc_hash::FxHashMap;
-use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicI32};
 use std::{
     collections::BTreeSet,
     io, mem,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
-use steel_crypto::{key_store::KeyStore, signature::ProfileKeyValidator};
+#[cfg(feature = "encryption")]
+use steel_crypto::key_store::KeyStore;
+#[cfg(feature = "secure-chat")]
+use steel_crypto::signature::ProfileKeyValidator;
 use steel_protocol::packet_traits::{ClientPacket, EncodedPacket};
 use steel_protocol::packets::game::{
     CCommandSuggestions, CEntityEvent, CLogin, CPlayerInfoUpdate, CRemovePlayerInfo,
@@ -129,9 +139,9 @@ use uuid::Uuid;
 const TAB_LIST_UPDATE_INTERVAL: u64 = 20;
 /// Interval in ticks between player info broadcasts (600 ticks = 30 seconds).
 const SEND_PLAYER_INFO_INTERVAL: u64 = 600;
-/// Wall-clock interval between saves of domain persistent server data.
-/// Matches vanilla's intended five-minute autosave cadence.
-const COMMAND_DATA_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(300);
+/// Wall-clock interval between autosaves of worlds, players and command-owned
+/// persistent server data. Matches vanilla's 6000-tick autosave at 20 TPS.
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy)]
 struct TabListTickStats {
@@ -231,8 +241,11 @@ pub async fn test_server_with_worlds_and_config(
         .num_threads(1)
         .build()
         .map_err(|error| format!("test chunk encoding pool should initialize: {error}"))?;
+    #[cfg(feature = "mojang-services")]
     let service_keys = ServiceKeyStore::new(None)
         .map_err(|error| format!("test services key store should initialize: {error}"))?;
+    #[cfg(all(feature = "secure-chat", not(feature = "mojang-services")))]
+    let service_keys = ServiceKeyStore::empty();
     let damage_history = loaded_worlds
         .first()
         .and_then(|world| world.damage_history.upgrade())
@@ -252,6 +265,7 @@ pub async fn test_server_with_worlds_and_config(
         config,
         permission_groups,
         cancel_token: CancellationToken::new(),
+        #[cfg(feature = "encryption")]
         key_store: KeyStore::create(),
         registry_cache,
         worlds,
@@ -275,10 +289,14 @@ pub async fn test_server_with_worlds_and_config(
         player_permission_updates: AsyncMutex::new(()),
         known_players: SyncMutex::new(KnownPlayerCacheState::new(KnownPlayers::new())),
         known_player_save_idle: Notify::new(),
+        #[cfg(feature = "mojang-services")]
         profile_lookup_client: reqwest::Client::new(),
+        #[cfg(feature = "secure-chat")]
         service_keys: Arc::new(service_keys),
         pending_player_joins: PlayerJoinQueue::new(),
         pending_player_disconnects: PlayerDisconnectQueue::new(),
+        autosave_writes: Arc::new(AsyncMutex::new(())),
+        save_requested: AtomicBool::new(false),
         pending_world_changes: SyncMutex::new(Vec::new()),
         pending_domain_switches: SyncMutex::new(Vec::new()),
         player_idle_timeout: AtomicI32::new(0),
@@ -484,6 +502,7 @@ pub struct Server {
     /// The cancellation token for graceful shutdown.
     pub cancel_token: CancellationToken,
     /// The key store for the server.
+    #[cfg(feature = "encryption")]
     pub key_store: KeyStore,
     /// The registry cache for the server.
     pub registry_cache: RegistryCache,
@@ -532,13 +551,20 @@ pub struct Server {
     /// Wakes shutdown when the single known-player save worker becomes idle.
     known_player_save_idle: Notify,
     /// HTTP client used by online-mode name-to-profile lookups.
+    #[cfg(feature = "mojang-services")]
     profile_lookup_client: reqwest::Client,
     /// Cached Mojang service keys used to validate player-key certificates.
+    #[cfg(feature = "secure-chat")]
     service_keys: Arc<ServiceKeyStore>,
     /// Player joins prepared by async I/O and finalized at the game tick safe point.
     pending_player_joins: PlayerJoinQueue,
     /// Disconnected players waiting to be detached at the next game tick safe point.
     pending_player_disconnects: PlayerDisconnectQueue,
+    /// Held by a running autosave. Disconnect saves wait on it so an autosave
+    /// snapshot of a player can never land on disk after their disconnect save.
+    autosave_writes: Arc<AsyncMutex<()>>,
+    /// Set by [`Server::request_save`]; the next tick starts an autosave.
+    save_requested: AtomicBool,
     /// Queued world changes to process after the tick.
     pub pending_world_changes: SyncMutex<Vec<(SharedEntity, WorldChangeRequest)>>,
     /// Queued domain switches to process after world ticks.
@@ -568,6 +594,13 @@ impl Drop for GameTickTaskGuard {
 
 impl Server {
     /// Returns the current server tick number.
+    /// Asks for an autosave at the next tick instead of waiting for the interval.
+    /// It runs the same way as a timed one, also while ticking is frozen, so an
+    /// embedder can save before its process is suspended or killed.
+    pub fn request_save(&self) {
+        self.save_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn current_tick(&self) -> u64 {
         self.tick_rate_manager.read().tick_count
     }
@@ -655,6 +688,20 @@ impl Server {
         command_registry: CommandRegistry,
     ) -> Result<Self, String> {
         validate_login_security(config.online_mode, config.encryption).map_err(str::to_owned)?;
+        #[cfg(not(feature = "mojang-services"))]
+        if config.online_mode {
+            return Err(
+                "online_mode needs steel-core's `mojang-services` feature; set online_mode = false"
+                    .to_owned(),
+            );
+        }
+        #[cfg(not(feature = "encryption"))]
+        if config.encryption {
+            return Err(
+                "encryption needs steel-core's `encryption` feature; set encryption = false"
+                    .to_owned(),
+            );
+        }
         let config = Arc::new(config);
         init_globals();
         log::info!(
@@ -664,11 +711,15 @@ impl Server {
         // Authlib starts this fetch alongside server initialization and waits on first use.
         // It runs whatever the login mode, because `handle_chat_session_update` reads these
         // keys with no online-mode gate, as vanilla does.
+        #[cfg(feature = "mojang-services")]
         let service_keys = Arc::new(
             ServiceKeyStore::new(config.services_server.as_deref())
                 .map_err(|error| format!("failed to configure Minecraft services keys: {error}"))?,
         );
+        #[cfg(feature = "mojang-services")]
         let service_keys_ready = service_keys.start(cancel_token.clone());
+        #[cfg(all(feature = "secure-chat", not(feature = "mojang-services")))]
+        let service_keys = Arc::new(ServiceKeyStore::empty());
 
         let registry_cache = RegistryCache::new(config.compression);
 
@@ -840,6 +891,7 @@ impl Server {
 
         // Steel finishes the initial attempt before opening its listener, except offline,
         // where `enforces_secure_chat` needs online mode so nothing acts on the result.
+        #[cfg(feature = "mojang-services")]
         if config.online_mode && service_keys_ready.await.is_err() {
             log::error!("Minecraft services key fetch task stopped before its initial attempt");
         }
@@ -849,6 +901,7 @@ impl Server {
             config,
             permission_groups,
             cancel_token,
+            #[cfg(feature = "encryption")]
             key_store: KeyStore::create(),
             worlds,
             online_players: PlayerMap::new(),
@@ -873,26 +926,40 @@ impl Server {
             player_permission_updates: AsyncMutex::new(()),
             known_players: SyncMutex::new(KnownPlayerCacheState::new(known_players)),
             known_player_save_idle: Notify::new(),
+            #[cfg(feature = "mojang-services")]
             profile_lookup_client: reqwest::Client::new(),
+            #[cfg(feature = "secure-chat")]
             service_keys,
             pending_player_joins: PlayerJoinQueue::new(),
             pending_player_disconnects: PlayerDisconnectQueue::new(),
+            autosave_writes: Arc::new(AsyncMutex::new(())),
+            save_requested: AtomicBool::new(false),
             pending_world_changes: SyncMutex::new(vec![]),
             pending_domain_switches: SyncMutex::new(vec![]),
         })
     }
 
     /// Returns the current player-certificate validator, if service keys are available.
+    #[cfg(feature = "secure-chat")]
     pub fn profile_key_signature_validator(&self) -> Option<Arc<ProfileKeyValidator>> {
         self.service_keys.profile_key_validator()
     }
 
     /// Returns whether secure chat can currently be enforced.
+    #[cfg(feature = "secure-chat")]
     #[must_use]
     pub fn enforces_secure_chat(&self) -> bool {
         self.config.enforce_secure_chat
             && self.config.online_mode
             && self.profile_key_signature_validator().is_some()
+    }
+
+    /// Returns whether secure chat can currently be enforced, which it never can without
+    /// the `secure-chat` feature.
+    #[cfg(not(feature = "secure-chat"))]
+    #[must_use]
+    pub const fn enforces_secure_chat(&self) -> bool {
+        false
     }
 
     /// Saves all dirty domain command storage through domain default worlds.
@@ -948,6 +1015,7 @@ impl Server {
         })
     }
 
+    #[cfg(feature = "secure-chat")]
     pub(crate) fn queue_chat_session_update(
         &self,
         player: &Arc<Player>,

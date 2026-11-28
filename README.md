@@ -86,6 +86,40 @@ Expect bugs and incomplete mechanics. If you try SteelMC, please share what you 
 on [Discord](https://steelmc.dev/discord) or open a
 [GitHub issue](https://github.com/Steel-Foundation/SteelMC/issues).
 
+## Building without the server jar
+
+The build turns data from the vanilla server jar into Rust source. The steel-utils
+build script unpacks the jar into `steel-utils/build_assets/`, downloading it with
+the `fetch-server-jar` feature (on by default) or reading the file named by
+`STEEL_SERVER_JAR`, and the build scripts write the `src/generated*` folders from it.
+
+That generated source is committed. When the build has no jar to unpack (no
+unpacked datapack of the targeted version, no `STEEL_SERVER_JAR`, and
+`fetch-server-jar` off), it uses the committed files as they are and rewrites none
+of them. This needs the `external-worldgen-data` and `external-structure-data`
+features of steel-core: without them the worldgen numbers and the structure
+template files are compiled in, so the jar is always needed.
+
+```bash
+cargo build -p steel-core --no-default-features \
+    --features external-worldgen-data,external-structure-data
+```
+
+To regenerate it, after a version bump or a change to a generator, build once with
+the jar, with the same features and without `fmt`. Only files whose content
+changed are written. To check that the committed source matches a jar, unpack that
+jar from scratch, build, and compare:
+
+```bash
+rm -rf steel-utils/build_assets/builtin_datapacks steel-utils/build_assets/en_us.json \
+    steel-utils/build_assets/deprecated.json steel-utils/build_assets/version.json
+STEEL_SERVER_JAR=/path/to/server.jar cargo build -p steel-core --no-default-features \
+    --features external-worldgen-data,external-structure-data
+git diff --exit-code -- steel-utils/src/generated steel-registry/src/generated \
+    steel-registry/src/generated_external steel-worldgen/src/generated_external \
+    steel-core/src/loot/generated
+```
+
 ## Contributing
 
 Contributions are welcome. Most changes begin by reading the vanilla source,

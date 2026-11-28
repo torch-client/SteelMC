@@ -8,6 +8,29 @@ build = "build/build.rs"
 
 [features]
 #default = ["stand-alone"]
+default = ["mojang-services", "fetch-server-jar", "secure-chat", "encryption"]
+# Mojang profile lookup and services public keys over HTTP. Without it online
+# mode is refused at startup.
+mojang-services = ["dep:reqwest", "secure-chat"]
+# Signed chat: player chat sessions, message chains and signature checks.
+# Without it player chat is always relayed unsigned.
+secure-chat = ["dep:steel-crypto", "dep:rsa"]
+# The RSA key pair used by the login encryption handshake. Without it
+# `encryption = true` is refused at startup.
+encryption = ["dep:steel-crypto"]
+# Lets the steel-utils build script download the Minecraft server jar.
+fetch-server-jar = [
+    "steel-utils/fetch-server-jar",
+    "steel-protocol/fetch-server-jar",
+    "steel-registry/fetch-server-jar",
+    "steel-worldgen/fetch-server-jar",
+]
+# Generated worldgen code reads the datapack numbers at runtime from the folder
+# passed to `steel_worldgen::data::install` instead of holding them as literals.
+external-worldgen-data = ["steel-worldgen/external-worldgen-data"]
+# The vanilla structure template files are not embedded. They are read at
+# runtime from the folder passed to `steel_registry::structure_data::install`.
+external-structure-data = ["steel-registry/external-structure-data"]
 stand-alone = []
 slow_chunk_gen = []
 test-framework = []
@@ -17,7 +40,7 @@ region-generation = []
 
 [dependencies]
 # Internal crates
-steel-crypto.workspace = true
+steel-crypto = { workspace = true, optional = true }
 steel-macros.workspace = true
 steel-protocol.workspace = true
 steel-registry.workspace = true
@@ -59,13 +82,13 @@ chrono.workspace = true
 uuid.workspace = true
 
 # Networking
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 
 # Logging
 log.workspace = true
 
 # Cryptography
-rsa.workspace = true
+rsa = { workspace = true, optional = true }
 rand.workspace = true
 sha2.workspace = true
 md5.workspace = true

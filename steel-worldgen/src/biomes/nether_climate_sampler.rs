@@ -45,12 +45,32 @@ impl NetherClimateSampler {
 
         // BlendedNoise: nether uses legacy random with seed + 0 (useLegacyRandomSource=true)
         let mut blended_rng = RandomSource::Legacy(LegacyRandom::from_seed(seed));
+        #[cfg(not(feature = "external-worldgen-data"))]
         let blended_noise = BlendedNoise::new(&mut blended_rng, 0.25, 0.375, 80.0, 60.0, 8.0);
+        #[cfg(feature = "external-worldgen-data")]
+        let slots = steel_worldgen::data::slots();
+        #[cfg(feature = "external-worldgen-data")]
+        let blended_noise = {
+            let [xz_scale, y_scale, xz_factor, y_factor, smear_scale_multiplier] =
+                NetherNoises::blended_noise_parameters(slots);
+            BlendedNoise::new(
+                &mut blended_rng,
+                xz_scale,
+                y_scale,
+                xz_factor,
+                y_factor,
+                smear_scale_multiplier,
+            )
+        };
 
         let noises = NetherNoises {
             n_nether__temperature: n_temperature,
             n_nether__vegetation: n_vegetation,
             blended_noise,
+            #[cfg(feature = "external-worldgen-data")]
+            slots: *slots,
+            #[cfg(feature = "external-worldgen-data")]
+            derived: NetherNoises::derived_values(slots),
         };
 
         Self {

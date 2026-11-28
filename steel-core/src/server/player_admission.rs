@@ -615,6 +615,8 @@ impl Server {
         } = pending;
         let uuid = player.gameprofile.id();
         let start = Instant::now();
+        // An autosave running now may hold an older snapshot of this player.
+        drop(self.autosave_writes.lock().await);
 
         if let Err(e) = self
             .player_data_storage
@@ -696,6 +698,7 @@ impl Server {
                 None,
                 existing_player.shows_hat(),
             );
+            #[cfg(feature = "secure-chat")]
             if let Some(session) = existing_player.chat_session()
                 && let Ok(protocol_data) = session.as_data().to_protocol_data()
             {
