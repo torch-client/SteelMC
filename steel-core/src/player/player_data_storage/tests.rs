@@ -881,3 +881,99 @@ async fn in_memory_permission_subjects_round_trip() {
         subjects
     );
 }
+
+#[tokio::test]
+async fn previous_storage_version_player_file_loads_with_a_fresh_enchantment_seed() {
+    init_vanilla_registry();
+
+    let current = sample_player_file(PLAYER_DATA_VERSION);
+    let legacy = LegacyPlayerDataFile {
+        data_version: LEGACY_PLAYER_DATA_VERSION,
+        pos: current.pos,
+        motion: current.motion,
+        rotation: current.rotation,
+        on_ground: current.on_ground,
+        fall_flying: current.fall_flying,
+        remaining_fire_ticks: current.remaining_fire_ticks,
+        ticks_frozen: current.ticks_frozen,
+        is_in_powder_snow: current.is_in_powder_snow,
+        was_in_powder_snow: current.was_in_powder_snow,
+        has_visual_fire: current.has_visual_fire,
+        health: current.health,
+        game_mode: current.game_mode,
+        prev_game_mode: current.prev_game_mode,
+        abilities: current.abilities,
+        inventory: current.inventory,
+        selected_slot: current.selected_slot,
+        world: current.world,
+        food_level: current.food_level,
+        food_saturation_level: current.food_saturation_level,
+        food_exhaustion_level: current.food_exhaustion_level,
+        food_tick_timer: current.food_tick_timer,
+        experience_level: current.experience_level,
+        experience_progress: current.experience_progress,
+        experience_total: current.experience_total,
+        score: current.score,
+        seen_credits: current.seen_credits,
+        root_vehicle: current.root_vehicle,
+        respawn_config: current.respawn_config,
+        ender_pearls: current.ender_pearls,
+        ender_items: current.ender_items,
+    };
+    let encoded = encode_file(
+        PLAYER_MAGIC,
+        LEGACY_PLAYER_STORAGE_VERSION,
+        wincode::serialize(&legacy),
+    )
+    .expect("legacy player file should encode");
+
+    let root = temp_storage_root("legacy-player");
+    let storage = match FilePlayerDataStorage::new(root.clone()).await {
+        Ok(storage) => storage,
+        Err(error) => panic!("test storage should initialize: {error}"),
+    };
+    let uuid = Uuid::from_u128(9);
+    let path = FilePlayerDataStorage::player_data_file(&storage.domain_players_dir("lobby"), uuid);
+    let parent = path.parent().expect("player data file should have a parent");
+    fs::create_dir_all(parent)
+        .await
+        .expect("player data directory should be creatable");
+    fs::write(&path, &encoded)
+        .await
+        .expect("legacy player file should be writable");
+
+    let loaded = storage
+        .load_domain("lobby", uuid)
+        .await
+        .expect("legacy player data should load")
+        .expect("legacy player data should be present");
+
+    assert_eq!(loaded.world, "lobby:void");
+    assert_eq!(loaded.selected_slot, 4);
+    assert_eq!(loaded.experience_level, 7);
+    assert_eq!(loaded.experience_total, 32);
+    assert_eq!(loaded.score, 9);
+    assert!(loaded.seen_credits);
+    assert_eq!(loaded.enchantment_seed, 0);
+
+    fs::remove_dir_all(root)
+        .await
+        .expect("temporary storage should be removable");
+}
+
+#[test]
+fn unknown_player_storage_version_is_rejected() {
+    let file = sample_player_file(PLAYER_DATA_VERSION);
+    let encoded = encode_file(
+        PLAYER_MAGIC,
+        PLAYER_STORAGE_VERSION + 1,
+        wincode::serialize(&file),
+    )
+    .expect("player file should encode");
+
+    let Err(error) = decode_player_file(&encoded) else {
+        panic!("an unknown player storage version must not decode");
+    };
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}

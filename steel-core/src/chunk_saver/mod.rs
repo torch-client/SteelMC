@@ -32,6 +32,7 @@
 
 mod bit_pack;
 mod format;
+mod legacy;
 mod ram_only;
 mod region_manager;
 pub mod registry;

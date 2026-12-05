@@ -39,6 +39,8 @@ use steel_utils::{BlockPos, Identifier};
 const PLAYER_MAGIC: [u8; 4] = *b"STLP";
 const GLOBAL_MAGIC: [u8; 4] = *b"STLG";
 const PLAYER_STORAGE_VERSION: u16 = 10;
+const LEGACY_PLAYER_STORAGE_VERSION: u16 = 9;
+const LEGACY_PLAYER_DATA_VERSION: i32 = 6;
 const GLOBAL_STORAGE_VERSION: u16 = 1;
 const GLOBAL_PLAYER_DATA_VERSION: i32 = 1;
 
@@ -93,6 +95,86 @@ struct PlayerDataFile {
     respawn_config: Option<RespawnConfigFile>,
     ender_pearls: Vec<EnderPearlFile>,
     ender_items: Vec<SlotFile>,
+}
+
+#[derive(SchemaRead)]
+#[cfg_attr(test, derive(SchemaWrite))]
+struct LegacyPlayerDataFile {
+    data_version: i32,
+    pos: [f64; 3],
+    motion: [f64; 3],
+    rotation: [f32; 2],
+    on_ground: bool,
+    fall_flying: bool,
+    remaining_fire_ticks: i32,
+    ticks_frozen: i32,
+    is_in_powder_snow: bool,
+    was_in_powder_snow: bool,
+    has_visual_fire: bool,
+    health: f32,
+    game_mode: i32,
+    prev_game_mode: Option<i32>,
+    abilities: AbilitiesFile,
+    inventory: Vec<SlotFile>,
+    selected_slot: i32,
+    world: String,
+    food_level: i32,
+    food_saturation_level: f32,
+    food_exhaustion_level: f32,
+    food_tick_timer: i32,
+    experience_level: i32,
+    experience_progress: f32,
+    experience_total: i32,
+    score: i32,
+    seen_credits: bool,
+    root_vehicle: Option<RootVehicleFile>,
+    respawn_config: Option<RespawnConfigFile>,
+    ender_pearls: Vec<EnderPearlFile>,
+    ender_items: Vec<SlotFile>,
+}
+
+impl From<LegacyPlayerDataFile> for PlayerDataFile {
+    fn from(file: LegacyPlayerDataFile) -> Self {
+        let data_version = if file.data_version == LEGACY_PLAYER_DATA_VERSION {
+            PLAYER_DATA_VERSION
+        } else {
+            file.data_version
+        };
+        Self {
+            data_version,
+            pos: file.pos,
+            motion: file.motion,
+            rotation: file.rotation,
+            on_ground: file.on_ground,
+            fall_flying: file.fall_flying,
+            remaining_fire_ticks: file.remaining_fire_ticks,
+            ticks_frozen: file.ticks_frozen,
+            is_in_powder_snow: file.is_in_powder_snow,
+            was_in_powder_snow: file.was_in_powder_snow,
+            has_visual_fire: file.has_visual_fire,
+            health: file.health,
+            game_mode: file.game_mode,
+            prev_game_mode: file.prev_game_mode,
+            abilities: file.abilities,
+            inventory: file.inventory,
+            selected_slot: file.selected_slot,
+            world: file.world,
+            food_level: file.food_level,
+            food_saturation_level: file.food_saturation_level,
+            food_exhaustion_level: file.food_exhaustion_level,
+            food_tick_timer: file.food_tick_timer,
+            experience_level: file.experience_level,
+            experience_progress: file.experience_progress,
+            experience_total: file.experience_total,
+            enchantment_seed: 0,
+            score: file.score,
+            seen_credits: file.seen_credits,
+            root_vehicle: file.root_vehicle,
+            respawn_config: file.respawn_config,
+            ender_pearls: file.ender_pearls,
+            ender_items: file.ender_items,
+        }
+    }
 }
 
 #[derive(SchemaWrite, SchemaRead)]
@@ -525,6 +607,15 @@ fn encode_player_file(file: &PlayerDataFile) -> io::Result<Vec<u8>> {
 }
 
 fn decode_player_file(bytes: &[u8]) -> io::Result<PlayerDataFile> {
+    if bytes.len() >= 6
+        && bytes[0..4] == PLAYER_MAGIC
+        && u16::from_le_bytes([bytes[4], bytes[5]]) == LEGACY_PLAYER_STORAGE_VERSION
+    {
+        let payload = decode_file(PLAYER_MAGIC, LEGACY_PLAYER_STORAGE_VERSION, bytes)?;
+        return wincode::deserialize::<LegacyPlayerDataFile>(&payload)
+            .map(PlayerDataFile::from)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+    }
     let payload = decode_file(PLAYER_MAGIC, PLAYER_STORAGE_VERSION, bytes)?;
     wincode::deserialize(&payload)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))

@@ -6,8 +6,8 @@
 
 use std::{
     fmt,
-    io::{self},
-    path::PathBuf,
+    io::{self, Write as _},
+    path::{Path, PathBuf},
     sync::Weak,
 };
 
@@ -26,9 +26,12 @@ use super::{
     ChunkStorage, LoadedChunk, PersistentChunk,
     format::{
         CHUNK_TABLE_SIZE, ChunkEntry, FILE_HEADER_SIZE, FIRST_DATA_SECTOR, FORMAT_VERSION,
-        MAX_CHUNK_SIZE, REGION_MAGIC, RegionHeader, RegionPos, SECTOR_SIZE,
+        MAX_CHUNK_SIZE, REGION_MAGIC, RegionHeader, RegionPos, SECTOR_SIZE, TOTAL_HEADER_SIZE,
     },
+    legacy::LegacyFormat,
 };
+
+const REGION_FILE_EXTENSION: &str = "srg";
 
 #[derive(Debug)]
 struct CorruptChunkData(String);
@@ -104,37 +107,7 @@ impl RegionManager {
             return self.create_region(pos).await;
         }
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .await?;
-
-        // Read and verify magic + version
-        let mut header_bytes = [0u8; FILE_HEADER_SIZE];
-        file.read_exact(&mut header_bytes).await?;
-
-        let magic = &header_bytes[0..4];
-        if magic != REGION_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid region file magic",
-            ));
-        }
-
-        let version = u16::from_le_bytes([header_bytes[4], header_bytes[5]]);
-        if version != FORMAT_VERSION {
-            // Version mismatch — backup the old file and create a fresh region.
-            drop(file);
-            let backup_path = path.with_extension(format!("srg.v{version}.bak"));
-            tracing::warn!(
-                "Region file {} has version {version} (expected {FORMAT_VERSION}), backing up to {} and recreating",
-                path.display(),
-                backup_path.display()
-            );
-            fs::rename(&path, &backup_path).await?;
-            return self.create_region(pos).await;
-        }
+        let mut file = Self::open_current_region_file(&path).await?;
 
         // Read chunk table
         let mut table_bytes = vec![0u8; CHUNK_TABLE_SIZE];
@@ -158,6 +131,159 @@ impl RegionManager {
             header_dirty: false,
             file_sectors,
         })
+    }
+
+    pub(crate) async fn upgrade_region_files(&self) -> io::Result<()> {
+        let _regions = self.regions.write().await;
+        let mut entries = match fs::read_dir(&self.base_path).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_none_or(|extension| extension != REGION_FILE_EXTENSION)
+                || !entry.file_type().await?.is_file()
+            {
+                continue;
+            }
+            drop(Self::open_current_region_file(&path).await?);
+        }
+        Ok(())
+    }
+
+    async fn open_region_file(path: &Path) -> io::Result<(File, u16)> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .await?;
+        let mut header_bytes = [0u8; FILE_HEADER_SIZE];
+        file.read_exact(&mut header_bytes).await?;
+        if header_bytes[0..4] != REGION_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Region file {} has an invalid magic", path.display()),
+            ));
+        }
+        Ok((file, u16::from_le_bytes([header_bytes[4], header_bytes[5]])))
+    }
+
+    async fn open_current_region_file(path: &Path) -> io::Result<File> {
+        let (file, version) = Self::open_region_file(path).await?;
+        if version == FORMAT_VERSION {
+            return Ok(file);
+        }
+        drop(file);
+        Self::upgrade_region_file(path, version).await?;
+        let (file, version) = Self::open_region_file(path).await?;
+        if version != FORMAT_VERSION {
+            return Err(Self::unsupported_version(path, version));
+        }
+        Ok(file)
+    }
+
+    fn unsupported_version(path: &Path, version: u16) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Region file {} has format version {version}, but only versions {} to {FORMAT_VERSION} can be read",
+                path.display(),
+                LegacyFormat::OLDEST_VERSION,
+            ),
+        )
+    }
+
+    async fn upgrade_region_file(path: &Path, version: u16) -> io::Result<()> {
+        let Some(format) = LegacyFormat::from_version(version) else {
+            return Err(Self::unsupported_version(path, version));
+        };
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || Self::rewrite_legacy_region(&path, format))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    fn rewrite_legacy_region(path: &Path, format: LegacyFormat) -> io::Result<()> {
+        let invalid = |reason: String| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Region file {} could not be upgraded from format version {}: {reason}",
+                    path.display(),
+                    format.version(),
+                ),
+            )
+        };
+        let bytes = std::fs::read(path)?;
+        let Some(table) = bytes.get(FILE_HEADER_SIZE..TOTAL_HEADER_SIZE) else {
+            return Err(invalid("the chunk table is truncated".to_owned()));
+        };
+        let file_sectors = bytes.len().div_ceil(SECTOR_SIZE) as u32;
+
+        let mut header = RegionHeader::new();
+        let mut chunks = Vec::new();
+        let mut next_sector = FIRST_DATA_SECTOR;
+        for (index, raw) in table.as_chunks::<8>().0.iter().enumerate() {
+            let sector_offset = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            if sector_offset == 0 {
+                continue;
+            }
+            let size_bytes = u32::from_le_bytes([raw[4], raw[5], raw[6], 0]);
+            let Some(upgrade) = format.upgrade_status(raw[7]) else {
+                return Err(invalid(format!(
+                    "chunk table entry {index} has unknown status {}",
+                    raw[7]
+                )));
+            };
+            let entry = ChunkEntry::new(sector_offset, size_bytes, upgrade.status());
+            Self::validate_chunk_entry(entry, file_sectors)
+                .map_err(|error| invalid(format!("chunk table entry {index}: {error}")))?;
+            let start = sector_offset as usize * SECTOR_SIZE;
+            let Some(compressed) = bytes.get(start..start + size_bytes as usize) else {
+                return Err(invalid(format!(
+                    "chunk table entry {index} points past the end of the file"
+                )));
+            };
+            let upgraded = format
+                .upgrade_chunk(compressed, upgrade)
+                .map_err(|error| invalid(format!("chunk table entry {index}: {error}")))?;
+            header.entries[index] =
+                ChunkEntry::new(next_sector, upgraded.len() as u32, upgrade.status());
+            next_sector += upgraded.len().div_ceil(SECTOR_SIZE) as u32;
+            chunks.extend_from_slice(&upgraded);
+            chunks.resize(chunks.len().next_multiple_of(SECTOR_SIZE), 0);
+        }
+
+        let data_start = FIRST_DATA_SECTOR as usize * SECTOR_SIZE;
+        let mut upgraded = Vec::with_capacity(data_start + chunks.len());
+        upgraded.extend_from_slice(&REGION_MAGIC);
+        upgraded.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        upgraded.resize(FILE_HEADER_SIZE, 0);
+        upgraded.extend_from_slice(&header.to_bytes());
+        upgraded.resize(data_start, 0);
+        upgraded.extend_from_slice(&chunks);
+
+        let backup_path = path.with_extension(format!(
+            "{REGION_FILE_EXTENSION}.v{}.backup",
+            format.version()
+        ));
+        let upgrading_path = path.with_extension(format!("{REGION_FILE_EXTENSION}.upgrading"));
+        std::fs::copy(path, &backup_path)?;
+        let mut file = std::fs::File::create(&upgrading_path)?;
+        file.write_all(&upgraded)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&upgrading_path, path)?;
+        tracing::info!(
+            "Upgraded region file {} from format version {} to {FORMAT_VERSION}; the original is kept at {}",
+            path.display(),
+            format.version(),
+            backup_path.display(),
+        );
+        Ok(())
     }
 
     /// Creates a new empty region file.
@@ -408,7 +534,11 @@ impl RegionManager {
     }
 
     fn encode_chunk(prepared: PreparedChunkSave) -> io::Result<Vec<u8>> {
-        let data = wincode::serialize(&prepared.persistent)
+        Self::encode_persistent(&prepared.persistent)
+    }
+
+    pub(super) fn encode_persistent(persistent: &PersistentChunk<'_>) -> io::Result<Vec<u8>> {
+        let data = wincode::serialize(persistent)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let compressed = zstd::encode_all(&data[..], 3)?;
 
@@ -619,22 +749,17 @@ impl RegionManager {
             return Ok(handle.header.entries[index].exists());
         }
 
-        drop(regions);
-
         // Need to read header from disk
         let path = self.region_path(region_pos);
         if !path.exists() {
             return Ok(false);
         }
 
-        let mut file = File::open(&path).await?;
-
-        // Skip magic + version
-        file.seek(io::SeekFrom::Start(FILE_HEADER_SIZE as u64))
-            .await?;
+        let mut file = Self::open_current_region_file(&path).await?;
 
         // Read just the one entry we need (8 bytes at index * 8)
-        file.seek(io::SeekFrom::Current((index * 8) as i64)).await?;
+        file.seek(io::SeekFrom::Start((FILE_HEADER_SIZE + index * 8) as u64))
+            .await?;
         let mut entry_bytes = [0u8; 8];
         file.read_exact(&mut entry_bytes).await?;
 
@@ -683,6 +808,7 @@ impl RegionManager {
 mod tests {
     use std::{
         env,
+        ffi::OsString,
         path::Path,
         process,
         sync::{
@@ -691,8 +817,15 @@ mod tests {
         },
     };
 
+    use steel_registry::{init_vanilla_registry, vanilla_blocks};
+    use steel_utils::{BlockPos, Identifier};
+
     use super::*;
-    use crate::chunk_saver::{PersistentChunk, PersistentLightData};
+    use crate::chunk_saver::legacy::ChunkV22;
+    use crate::chunk_saver::{
+        PersistentBiomeData, PersistentBlockState, PersistentChunk, PersistentLightData,
+        PersistentSection,
+    };
 
     static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -971,5 +1104,172 @@ mod tests {
         fs::remove_dir_all(directory)
             .await
             .expect("test directory should be removable");
+    }
+
+    fn stone_chunk_v22() -> ChunkV22<'static> {
+        ChunkV22 {
+            last_modified: 1,
+            block_states: vec![PersistentBlockState {
+                name: vanilla_blocks::STONE.key.clone(),
+                properties: Vec::new(),
+            }],
+            biomes: vec![Identifier::vanilla_static("plains")],
+            sections: vec![PersistentSection::Homogeneous {
+                block_state: 0,
+                biomes: PersistentBiomeData::Homogeneous { biome: 0 },
+            }],
+            block_entities: Vec::new(),
+            entities: Vec::new(),
+            block_ticks: Vec::new(),
+            fluid_ticks: Vec::new(),
+            heightmaps: Vec::new(),
+            light: PersistentLightData::default(),
+            carving_mask: Some(vec![u64::MAX; 4]),
+            postprocessing: vec![vec![0]],
+            structure_starts: Vec::new(),
+            structure_references: Vec::new(),
+            pois: Vec::new(),
+        }
+    }
+
+    async fn write_region_file(
+        directory: &Path,
+        region_pos: RegionPos,
+        version: u16,
+        chunks: &[(ChunkPos, u8, Vec<u8>)],
+    ) -> PathBuf {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&REGION_MAGIC);
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.resize(TOTAL_HEADER_SIZE, 0);
+        bytes.resize(FIRST_DATA_SECTOR as usize * SECTOR_SIZE, 0);
+        for (pos, status, payload) in chunks {
+            let (local_x, local_z) = RegionPos::local_chunk_pos(pos.0.x, pos.0.y);
+            let entry = FILE_HEADER_SIZE + RegionHeader::chunk_index(local_x, local_z) * 8;
+            let sector = (bytes.len() / SECTOR_SIZE) as u32;
+            bytes[entry..entry + 4].copy_from_slice(&sector.to_le_bytes());
+            bytes[entry + 4..entry + 7].copy_from_slice(&(payload.len() as u32).to_le_bytes()[..3]);
+            bytes[entry + 7] = *status;
+            bytes.extend_from_slice(payload);
+            bytes.resize(bytes.len().next_multiple_of(SECTOR_SIZE), 0);
+        }
+        fs::create_dir_all(directory)
+            .await
+            .expect("test directory should be creatable");
+        let path = directory.join(region_pos.filename());
+        fs::write(&path, &bytes)
+            .await
+            .expect("test region should be written");
+        path
+    }
+
+    async fn region_file_version(path: &Path) -> u16 {
+        let bytes = fs::read(path).await.expect("region file should be readable");
+        u16::from_le_bytes([bytes[4], bytes[5]])
+    }
+
+    #[tokio::test]
+    async fn format_v22_region_is_upgraded_and_loads_its_chunks() {
+        init_vanilla_registry();
+        let directory = test_directory("legacy-v22");
+        let carved = ChunkPos::new(0, 0);
+        let surfaced = ChunkPos::new(1, 0);
+        let decorated = ChunkPos::new(2, 0);
+        let payload = zstd::encode_all(
+            wincode::serialize(&stone_chunk_v22())
+                .expect("legacy chunk should encode")
+                .as_slice(),
+            1,
+        )
+        .expect("legacy chunk should compress");
+        let region_pos = RegionPos::from_chunk(0, 0);
+        let path = write_region_file(
+            &directory,
+            region_pos,
+            22,
+            &[
+                (carved, 6, payload.clone()),
+                (surfaced, 5, payload.clone()),
+                (decorated, 7, payload),
+            ],
+        )
+        .await;
+
+        let manager = RegionManager::new(&directory);
+        let pool = test_thread_pool();
+        let stone = vanilla_blocks::STONE.default_state();
+        let air = vanilla_blocks::AIR.default_state();
+        for (pos, status, block) in [
+            (carved, ChunkStatus::Terrain, stone),
+            (surfaced, ChunkStatus::Biomes, air),
+            (decorated, ChunkStatus::Features, stone),
+        ] {
+            assert!(
+                manager
+                    .acquire_chunk(pos)
+                    .await
+                    .expect("legacy region should open")
+            );
+            let loaded = manager
+                .load_chunk(pos, 0, 16, Weak::new(), &pool)
+                .await
+                .expect("upgraded chunk should load")
+                .expect("upgraded chunk should exist");
+            assert_eq!(loaded.status, status);
+            assert_eq!(
+                loaded
+                    .chunk
+                    .get_block_state(BlockPos::new(pos.0.x * 16, 0, pos.0.y * 16)),
+                block
+            );
+            assert_eq!(loaded.chunk.inhabited_time(), 0);
+            manager
+                .release_chunk(pos)
+                .await
+                .expect("region should release");
+        }
+
+        assert_eq!(region_file_version(&path).await, FORMAT_VERSION);
+        let backup = path.with_extension(format!("{REGION_FILE_EXTENSION}.v22.backup"));
+        assert_eq!(region_file_version(&backup).await, 22);
+        fs::remove_dir_all(directory)
+            .await
+            .expect("test directory should be removable");
+    }
+
+    #[tokio::test]
+    async fn unknown_region_format_versions_fail_without_touching_the_file() {
+        for version in [LegacyFormat::OLDEST_VERSION - 1, FORMAT_VERSION + 1] {
+            let directory = test_directory("unknown-version");
+            let pos = ChunkPos::new(0, 0);
+            let region_pos = RegionPos::from_chunk(0, 0);
+            let path = write_region_file(&directory, region_pos, version, &[]).await;
+
+            let manager = RegionManager::new(&directory);
+            let Err(error) = manager.upgrade_region_files().await else {
+                panic!("format version {version} must not open");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let message = error.to_string();
+            assert!(message.contains(&region_pos.filename()), "{message}");
+            assert!(message.contains(&format!("format version {version}")), "{message}");
+            let Err(error) = manager.acquire_chunk(pos).await else {
+                panic!("format version {version} must not open lazily");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+            assert_eq!(region_file_version(&path).await, version);
+            let mut entries = fs::read_dir(&directory)
+                .await
+                .expect("test directory should be listable");
+            let mut names = Vec::new();
+            while let Some(entry) = entries.next_entry().await.expect("entry should be readable") {
+                names.push(entry.file_name());
+            }
+            assert_eq!(names, [OsString::from(region_pos.filename())]);
+            fs::remove_dir_all(directory)
+                .await
+                .expect("test directory should be removable");
+        }
     }
 }

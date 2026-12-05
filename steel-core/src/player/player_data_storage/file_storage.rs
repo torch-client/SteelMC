@@ -154,8 +154,9 @@ impl FilePlayerDataStorage {
             return Ok(None);
         }
         let bytes = fs::read(&path).await?;
-        let file = decode_player_file(&bytes)?;
-        let data = file.into_persistent()?;
+        let data = decode_player_file(&bytes)
+            .and_then(PlayerDataFile::into_persistent)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
         log::debug!("Loaded player data for {uuid} in domain {domain}");
 
         Ok(Some(data))

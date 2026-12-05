@@ -392,7 +392,9 @@ impl World {
         // Create storage backend based on config
         let storage: Arc<ChunkStorage> = match &config.storage {
             WorldStorageConfig::Disk { path } => {
-                Arc::new(ChunkStorage::Disk(RegionManager::new(path.clone())))
+                let regions = RegionManager::new(path.clone());
+                regions.upgrade_region_files().await?;
+                Arc::new(ChunkStorage::Disk(regions))
             }
             WorldStorageConfig::RamOnly => {
                 Arc::new(ChunkStorage::RamOnly(RamOnlyStorage::empty_world()))
