@@ -94,5 +94,5 @@ fmt = ["dep:prettyplease", "dep:syn"]
 # is missing or outdated. Without it the jar is read from `STEEL_SERVER_JAR`.
 fetch-server-jar = ["dep:reqwest"]
 
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 tokio = { workspace = true, features = ["fs"] }

@@ -10,9 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use serde::{Serialize, de::DeserializeOwned};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use tokio::{fs, io::AsyncWriteExt};
 use wincode::{SchemaRead, SchemaWrite, config::DefaultConfig};
 
@@ -53,7 +53,7 @@ impl SavedDataName {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     fn file_name(self) -> String {
         format!("{}.toml", self.0)
     }
@@ -165,7 +165,7 @@ impl SavedDataManager {
 
     /// Loads saved data, or returns `T::default()` when the data file is absent
     /// or this world has no persistent storage.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     pub async fn load_or_default<T>(&self, name: SavedDataName) -> io::Result<T>
     where
         T: DeserializeOwned + Default,
@@ -208,7 +208,7 @@ impl SavedDataManager {
     }
 
     /// Saves a typed value by syncing a new file before replacing the saved file.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     pub async fn save<T>(&self, name: SavedDataName, data: &T) -> io::Result<()>
     where
         T: Serialize,
@@ -250,7 +250,7 @@ impl SavedDataManager {
         result
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     fn path_for(&self, name: SavedDataName) -> Option<PathBuf> {
         self.data_dir
             .as_ref()
