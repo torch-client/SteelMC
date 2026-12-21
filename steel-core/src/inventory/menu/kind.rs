@@ -8,6 +8,7 @@ use steel_utils::{BlockPos, ErasedType};
 
 use crate::inventory::container::DEFAULT_DISTANCE_BUFFER;
 use crate::inventory::menu::behavior::MenuBehavior;
+use crate::inventory::place_recipe::RecipeGrid;
 use crate::world::World;
 use crate::{
     inventory::lock::{ContainerId, ContainerLockGuard},
@@ -56,6 +57,11 @@ pub trait MenuKind: ErasedType + Send + Sync {
         _player: &Player,
     ) -> bool {
         false
+    }
+
+    /// The slots recipe-book clicks fill, or `None` for menus without a book.
+    fn recipe_grid(&self) -> Option<RecipeGrid> {
+        None
     }
 
     /// Runs after initial contents are built but before they're sent, so

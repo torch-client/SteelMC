@@ -108,7 +108,8 @@ impl GeneratedImports {
 #[derive(Debug, Clone)]
 pub(crate) struct DiscoveredObject {
     pub(crate) struct_name: String,
-    pub(crate) class_name: String,
+    /// Classes the struct implements. Repeating `class = "..."` lists several.
+    pub(crate) class_names: Vec<String>,
     pub(crate) fields: Vec<JsonArgField>,
     pub(crate) spawn_rule: bool,
     /// How many sub-entities the type owns, from `parts = N`. Declared on the struct, not
@@ -125,7 +126,10 @@ pub(crate) fn parse_object_behavior(
         .iter()
         .find(|a| path_ends_with(a.path(), attribute_name))?;
     let args = parse_behavior_args(attr, attribute_name);
-    let class_name = args.class_name.unwrap_or(s.ident.to_string());
+    let mut class_names = args.class_names;
+    if class_names.is_empty() {
+        class_names.push(s.ident.to_string());
+    }
 
     let mut fields = Vec::new();
     if let syn::Fields::Named(ref named) = s.fields {
@@ -138,7 +142,7 @@ pub(crate) fn parse_object_behavior(
 
     Some(DiscoveredObject {
         struct_name: s.ident.to_string(),
-        class_name,
+        class_names,
         fields,
         spawn_rule: args.spawn_rule,
         part_count: args.part_count,
@@ -414,7 +418,7 @@ pub(crate) fn generate_arg(
 /// `#[entity_behavior(class = "Pig", spawn_rule)]` or `#[entity_behavior(parts = 8)]`.
 #[derive(Default)]
 struct BehaviorArgs {
-    class_name: Option<String>,
+    class_names: Vec<String>,
     spawn_rule: bool,
     part_count: u32,
 }
@@ -431,7 +435,7 @@ fn parse_behavior_args(attr: &syn::Attribute, attribute_name: &str) -> BehaviorA
         if meta.path.is_ident("class") {
             let value = meta.value()?;
             let lit: syn::LitStr = value.parse()?;
-            args.class_name = Some(lit.value());
+            args.class_names.push(lit.value());
         } else if meta.path.is_ident("spawn_rule") {
             args.spawn_rule = true;
         } else if meta.path.is_ident("parts") {
@@ -472,8 +476,9 @@ pub(crate) fn scan_object_behaviors_with_pattern(
             if let syn::Item::Struct(s) = item
                 && let Some(info) = parse_object_behavior(s, attribute_name)
             {
-                let class_name = info.class_name.clone();
-                discovered.insert(class_name, info);
+                for class_name in &info.class_names {
+                    discovered.insert(class_name.clone(), info.clone());
+                }
             }
         }
     }

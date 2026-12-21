@@ -72,6 +72,7 @@ use crate::chunk::{
 use crate::chunk_saver::ChunkStorage;
 use crate::player::connection::NetworkConnection;
 use crate::world::World;
+use crate::world::natural_spawner::{self, SPAWN_DISTANCE_CHUNKS, is_chunk_in_spawn_distance};
 use crate::world::tick_scheduler::{BlockTick, FluidTick, ScheduledTickRunBatch};
 use crate::worldgen::{ChunkGeneratorType, WorldGenContext};
 use crate::{entity::Entity, player::Player};
@@ -95,11 +96,6 @@ pub use region_generation::RegionGenerationError;
 const GENERATION_THREAD_MULTIPLE: usize = 2;
 // Vanilla applies this limit independently to block ticks and fluid ticks.
 const MAX_SCHEDULED_TICKS_PER_TICK: usize = 65_536;
-/// Squared block distance from a chunk center within which a non-spectator
-/// player makes that chunk a natural-spawn candidate.
-const SPAWN_CANDIDATE_PLAYER_DISTANCE_SQUARED: f64 = 16_384.0;
-/// Chunk radius around a player tracked by vanilla's natural-spawn counter.
-const NATURAL_SPAWN_CHUNK_RADIUS: i32 = 8;
 
 /// Lifetime, in ticks, of a thrown ender pearl's chunk ticket (vanilla
 /// `TicketType.ENDER_PEARL` timeout). The pearl refreshes it every
@@ -865,12 +861,13 @@ impl ChunkMap {
         }
     }
 
-    /// Advances inhabited time for loaded Full chunks that are natural-spawn candidates.
+    /// Advances inhabited time for loaded Full chunks that are natural-spawn candidates,
+    /// then spawns mobs in them.
     ///
     /// Vanilla's spawn-candidate tracker only retains chunks near a non-spectator
     /// player, and `collectSpawningChunks` still requires the chunk center to be
     /// within 128 blocks of that player.
-    fn tick_spawning_chunks(&self, world: &World) {
+    fn tick_spawning_chunks(&self, world: &Arc<World>) {
         let mut player_positions = Vec::new();
         world.players.iter_players(|_, player| {
             if !player.is_spectator() {
@@ -880,40 +877,49 @@ impl ChunkMap {
         });
         // The radius square bounds every chunk within spawn distance, so checking
         // distance against the producing player yields the full spawning set.
-        // The set dedups chunks near several players so each ticks once.
-        let mut spawning_chunks = FxHashSet::default();
+        // The sets dedup chunks near several players so each ticks once.
+        let mut natural_spawn_chunks = FxHashSet::default();
+        let mut visited_chunks = FxHashSet::default();
+        let mut spawning_chunks = Vec::new();
         for &position in &player_positions {
             let ChunkPos(center) = ChunkPos::from_entity_pos(position);
-            for x in center.x - NATURAL_SPAWN_CHUNK_RADIUS..=center.x + NATURAL_SPAWN_CHUNK_RADIUS {
-                for z in
-                    center.y - NATURAL_SPAWN_CHUNK_RADIUS..=center.y + NATURAL_SPAWN_CHUNK_RADIUS
-                {
+            for x in center.x - SPAWN_DISTANCE_CHUNKS..=center.x + SPAWN_DISTANCE_CHUNKS {
+                for z in center.y - SPAWN_DISTANCE_CHUNKS..=center.y + SPAWN_DISTANCE_CHUNKS {
                     let pos = ChunkPos::new(x, z);
-                    let delta_x = f64::from(pos.middle_block_x()) - position.x;
-                    let delta_z = f64::from(pos.middle_block_z()) - position.z;
-                    if delta_x * delta_x + delta_z * delta_z
-                        < SPAWN_CANDIDATE_PLAYER_DISTANCE_SQUARED
-                        && spawning_chunks.insert(pos)
+                    natural_spawn_chunks.insert(pos);
+                    if is_chunk_in_spawn_distance(pos, position)
+                        && visited_chunks.insert(pos)
+                        && self.tick_spawning_chunk(pos)
                     {
-                        self.tick_spawning_chunk(pos);
+                        spawning_chunks.push(pos);
                     }
                 }
             }
         }
+
+        natural_spawner::tick(
+            world,
+            &player_positions,
+            natural_spawn_chunks.len() as i32,
+            spawning_chunks,
+        );
     }
 
-    fn tick_spawning_chunk(&self, pos: ChunkPos) {
+    /// Returns whether the chunk is loaded and block ticking.
+    fn tick_spawning_chunk(&self, pos: ChunkPos) -> bool {
         let Some(holder) = self.chunks.read_sync(&pos, |_, holder| Arc::clone(holder)) else {
-            return;
+            return false;
         };
         if !is_block_ticking(holder.load_level())
             || !holder.ticking_readiness_snapshot().is_block_ticking()
         {
-            return;
+            return false;
         }
-        if let Some(chunk) = holder.try_full_chunk() {
-            chunk.common().increment_inhabited_time();
-        }
+        let Some(chunk) = holder.try_full_chunk() else {
+            return false;
+        };
+        chunk.common().increment_inhabited_time();
+        true
     }
 
     /// Processes chunk updates, ticks chunks, and executes ready scheduled ticks.

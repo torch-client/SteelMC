@@ -16,15 +16,16 @@ use std::sync::Arc;
 use steel_math::{round_f32, round_f64, wrap_degrees};
 use steel_protocol::packets::game::{
     CMoveVehicle, CPlayerPosition, PlayerCommandAction, RelativeMovement, SAcceptTeleportation,
-    SMovePlayer, SMoveVehicle, SPlayerCommand, SPlayerInput,
+    SMovePlayer, SMoveVehicle, SPaddleBoat, SPlayerCommand, SPlayerInput,
 };
 use steel_registry::entity_type::EntityTypeRef;
 use steel_registry::stat::custom::CustomStatRef;
 use steel_registry::vanilla_game_rules::{ELYTRA_MOVEMENT_CHECK, PLAYER_MOVEMENT_CHECK};
 use steel_registry::{vanilla_custom_stats, vanilla_entities, vanilla_mob_effects};
 use steel_utils::types::GameType;
-use steel_utils::{TICKS_PER_SECOND, translations};
+use steel_utils::{Downcast as _, TICKS_PER_SECOND, translations};
 
+use crate::entity::entities::BoatEntity;
 use crate::entity::{
     AcceptedClientMovement, AcceptedClientMovementOutcome, Entity, EntityMoveError, LivingEntity,
     get_input_vector,
@@ -961,6 +962,34 @@ impl Player {
         self.reset_last_action_time();
 
         self.set_crouching(input.shift());
+    }
+
+    /// Places the player next to a vehicle it just stepped off.
+    pub(in crate::player) fn move_to_dismount_location(&self, vehicle: &dyn Entity) {
+        if vehicle.is_removed() {
+            return;
+        }
+        let Some(location) = vehicle.dismount_location_for_passenger(self) else {
+            return;
+        };
+        let (yaw, pitch) = self.rotation();
+        if let Err(error) = self.teleport(location, yaw, pitch) {
+            log::debug!(
+                "Failed to move player {} off vehicle {}: {error}",
+                self.id(),
+                vehicle.id()
+            );
+        }
+    }
+
+    /// Handles the paddle state of a boat the player controls.
+    pub fn handle_paddle_boat(&self, packet: &SPaddleBoat) {
+        let Some(vehicle) = self.controlled_vehicle() else {
+            return;
+        };
+        if let Some(boat) = vehicle.as_ref().downcast_ref::<BoatEntity>() {
+            boat.set_paddle_state(packet.left, packet.right);
+        }
     }
 
     /// Handles a player command packet (sprinting, elytra, leaving bed, etc).

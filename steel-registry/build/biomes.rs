@@ -10,6 +10,7 @@ use crate::generator_functions::{
     generate_identifier, generate_option, generate_sound_event_ref, generate_vec,
     sorted_dir_entries,
 };
+use crate::structure::{SpawnerCountJson, parse_spawner_count};
 use heck::ToShoutySnakeCase;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
@@ -71,13 +72,6 @@ pub struct BiomeJson {
     temperature_modifier: TemperatureModifier,
 
     effects: BiomeEffects,
-
-    #[serde(default)]
-    creature_spawn_probability: f32,
-    #[serde(default)]
-    spawners: FxHashMap<String, Vec<SpawnerData>>,
-    #[serde(default)]
-    spawn_costs: FxHashMap<Identifier, SpawnCost>,
 
     carvers: VecOrSingle<Identifier>,
     features: Vec<Vec<Identifier>>,
@@ -152,15 +146,32 @@ impl From<BiomeEffectsJson> for BiomeEffects {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+/// Environment attribute holding a biome's `MobSpawnSettings`.
+const NATURAL_MOB_SPAWNS: &str = "minecraft:gameplay/natural_mob_spawns";
+/// Environment attribute holding a biome's chunk generation spawn chance.
+const CREATURE_SPAWN_PROBABILITY: &str = "minecraft:gameplay/creature_world_gen_spawn_probability";
+/// Attribute default used by biomes that do not set their own chance.
+const DEFAULT_CREATURE_SPAWN_PROBABILITY: f32 = 0.1;
+
+/// Attribute value wrapper: the modifier says how it combines with the dimension's value.
+#[derive(Deserialize, Debug)]
+struct MobSpawnsAttribute {
+    argument: MobSpawnSettings,
+    modifier: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct MobSpawnSettings {
+    spawns_by_category: FxHashMap<String, Vec<SpawnerData>>,
+    spawn_costs: FxHashMap<Identifier, SpawnCost>,
+}
+
+#[derive(Deserialize, Debug)]
 pub struct SpawnerData {
     #[serde(rename = "type")]
     entity_type: Identifier,
     weight: i32,
-    #[serde(rename = "minCount")]
-    min_count: i32,
-    #[serde(rename = "maxCount")]
-    max_count: i32,
+    count: SpawnerCountJson,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -322,6 +333,35 @@ fn extract_attributes_to_effects(
     }
 }
 
+fn extract_mob_spawns(
+    attributes: &FxHashMap<String, Value>,
+    biome_name: &str,
+) -> MobSpawnSettings {
+    let value = attributes
+        .get(NATURAL_MOB_SPAWNS)
+        .unwrap_or_else(|| panic!("{biome_name} has no {NATURAL_MOB_SPAWNS} attribute"));
+    let attribute: MobSpawnsAttribute = serde_json::from_value(value.clone())
+        .unwrap_or_else(|e| panic!("Failed to parse mob spawns of {biome_name}: {e}"));
+    assert_eq!(
+        attribute.modifier, "overlay",
+        "unsupported mob spawns modifier in {biome_name}"
+    );
+    attribute.argument
+}
+
+fn extract_creature_spawn_probability(
+    attributes: &FxHashMap<String, Value>,
+    biome_name: &str,
+) -> f32 {
+    attributes.get(CREATURE_SPAWN_PROBABILITY).map_or(
+        DEFAULT_CREATURE_SPAWN_PROBABILITY,
+        |value| {
+            serde_json::from_value(value.clone())
+                .unwrap_or_else(|e| panic!("Failed to parse spawn chance of {biome_name}: {e}"))
+        },
+    )
+}
+
 fn generate_temperature_modifier(modifier: &TemperatureModifier) -> TokenStream {
     match modifier {
         TemperatureModifier::None => quote! { TemperatureModifier::None },
@@ -375,8 +415,8 @@ where
 fn generate_spawner_data(data: &SpawnerData) -> TokenStream {
     let entity_type = generate_identifier(&data.entity_type);
     let weight = data.weight;
-    let min_count = data.min_count;
-    let max_count = data.max_count;
+    let (min_count, max_count) =
+        parse_spawner_count(&data.count, &data.entity_type.to_string());
 
     quote! {
         SpawnerData {
@@ -551,10 +591,13 @@ pub(crate) fn build() -> TokenStream {
         let downfall = biome.downfall;
         let temperature_modifier = generate_temperature_modifier(&biome.temperature_modifier);
         let effects = generate_biome_effects(&biome.effects);
-        let creature_spawn_probability = biome.creature_spawn_probability;
-        let spawners =
-            generate_hashmap_string(&biome.spawners, |v| generate_vec(v, generate_spawner_data));
-        let spawn_costs = generate_hashmap_resource(&biome.spawn_costs, generate_spawn_cost);
+        let creature_spawn_probability =
+            extract_creature_spawn_probability(&biome.attributes, biome_name);
+        let mob_spawns = extract_mob_spawns(&biome.attributes, biome_name);
+        let spawners = generate_hashmap_string(&mob_spawns.spawns_by_category, |v| {
+            generate_vec(v, generate_spawner_data)
+        });
+        let spawn_costs = generate_hashmap_resource(&mob_spawns.spawn_costs, generate_spawn_cost);
         let carvers = generate_vec(&biome.carvers.clone().into_vec(), generate_identifier);
         let features = generate_vec(&biome.features, |inner_vec| {
             generate_vec(inner_vec, generate_identifier)

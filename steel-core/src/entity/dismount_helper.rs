@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use glam::DVec3;
+use steel_math::trig;
 use steel_registry::blocks::{
     block_state_ext::BlockStateExt,
     properties::BlockStateProperties,
@@ -18,6 +19,8 @@ use crate::entity::Entity;
 use crate::entity::ai::walk::WalkPathEvaluator;
 use crate::physics::{CollisionWorld, WorldCollisionProvider};
 use crate::world::World;
+
+const ESCAPE_MARGIN: f64 = 9.999_999_747_378_752e-6;
 
 #[must_use]
 #[expect(
@@ -53,10 +56,6 @@ pub(crate) fn can_dismount_to(world: &Arc<World>, aabb: &WorldAabb) -> bool {
 }
 
 #[must_use]
-#[expect(
-    dead_code,
-    reason = "vanilla DismountHelper foundation; vehicle dismounts use this next"
-)]
 pub(crate) fn can_dismount_to_pose(
     world: &Arc<World>,
     location: DVec3,
@@ -104,21 +103,17 @@ pub(crate) fn find_safe_dismount_location(
     block_pos: BlockPos,
     check_dangerous: bool,
 ) -> Option<DVec3> {
-    if check_dangerous && is_block_dangerous(entity, world.get_block_state(block_pos)) {
+    if check_dangerous
+        && is_block_dangerous(entity.fire_immune(), world.get_block_state(block_pos))
+    {
         return None;
     }
 
-    let floor_height = block_floor_height(
-        non_climbable_shape(world, block_pos),
-        non_climbable_shape(world, block_pos.below()),
-    );
-    if !is_block_floor_valid(floor_height) {
-        return None;
-    }
+    let floor_height = valid_floor_height(world, block_pos)?;
 
     if check_dangerous
         && floor_height <= 0.0
-        && is_block_dangerous(entity, world.get_block_state(block_pos.below()))
+        && is_block_dangerous(entity.fire_immune(), world.get_block_state(block_pos.below()))
     {
         return None;
     }
@@ -154,6 +149,35 @@ pub(crate) fn find_safe_dismount_location(
     }
 
     Some(position)
+}
+
+/// Returns the floor height inside the block at `pos`, if a passenger can stand there.
+#[must_use]
+pub(crate) fn valid_floor_height(world: &Arc<World>, pos: BlockPos) -> Option<f64> {
+    let floor_height = block_floor_height(
+        non_climbable_shape(world, pos),
+        non_climbable_shape(world, pos.below()),
+    );
+    is_block_floor_valid(floor_height).then_some(floor_height)
+}
+
+/// Returns the horizontal offset in the direction of `yaw` that clears a vehicle's collider.
+#[must_use]
+pub(crate) fn horizontal_escape_vector(
+    collider_width: f64,
+    passenger_width: f64,
+    yaw: f32,
+) -> DVec3 {
+    let distance = (collider_width + passenger_width + ESCAPE_MARGIN) / 2.0;
+    let yaw = f64::from(yaw.to_radians());
+    let x = -trig::sin(yaw);
+    let z = trig::cos(yaw);
+    let scale = f64::from(x.abs().max(z.abs()));
+    DVec3::new(
+        f64::from(x) * distance / scale,
+        0.0,
+        f64::from(z) * distance / scale,
+    )
 }
 
 fn non_climbable_shape(world: &Arc<World>, pos: BlockPos) -> OffsetVoxelShape {
@@ -201,9 +225,9 @@ fn is_block_floor_valid(block_floor_height: f64) -> bool {
     !block_floor_height.is_infinite() && block_floor_height < 1.0
 }
 
-fn is_block_dangerous(entity: &dyn Entity, state: BlockStateId) -> bool {
+pub(crate) fn is_block_dangerous(fire_immune: bool, state: BlockStateId) -> bool {
     // TODO: mirror vanilla entitytype.immuneto when the entity types carry entity specific immune block tag
-    if !entity.fire_immune() && WalkPathEvaluator::is_burning_block(state) {
+    if !fire_immune && WalkPathEvaluator::is_burning_block(state) {
         return true;
     }
 

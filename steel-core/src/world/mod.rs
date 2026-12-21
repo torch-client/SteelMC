@@ -128,6 +128,7 @@ pub mod explosion;
 pub mod game_event;
 mod level_effects;
 mod level_reader;
+pub(crate) mod natural_spawner;
 mod player_index;
 pub(crate) mod player_spawn_finder;
 mod portals;
@@ -821,6 +822,15 @@ impl LevelReader for World {
 
     fn ambient_light(&self) -> f32 {
         self.dimension_type.ambient_light
+    }
+
+    fn height_at(&self, heightmap_type: HeightmapType, x: i32, z: i32) -> i32 {
+        let final_type = match heightmap_type {
+            HeightmapType::WorldSurfaceWg => HeightmapType::WorldSurface,
+            HeightmapType::OceanFloorWg => HeightmapType::OceanFloor,
+            other => other,
+        };
+        self.level_height_at(final_type, x, z)
     }
 
     fn min_y(&self) -> i32 {

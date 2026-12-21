@@ -847,6 +847,13 @@ pub trait Entity: EntityEventSource + ErasedType + Send + Sync + 'static {
         self.position() + self.passenger_attachment_point(passenger)
     }
 
+    /// Returns where a player that steps off this vehicle is placed, and may change its pose.
+    ///
+    /// `None` leaves the player at its seat.
+    fn dismount_location_for_passenger(&self, _passenger: &dyn Entity) -> Option<DVec3> {
+        None
+    }
+
     /// Repositions a direct passenger from this vehicle's attachment point.
     fn position_rider(&self, passenger: &dyn Entity, move_behavior: RiderMove) {
         position_rider_default(self, passenger, move_behavior);
@@ -932,6 +939,11 @@ pub trait Entity: EntityEventSource + ErasedType + Send + Sync + 'static {
 
     /// Applies vanilla entity-to-entity push separation.
     fn push_entity(&self, entity: &dyn Entity) {
+        self.default_push_entity(entity);
+    }
+
+    /// Applies the base entity's push separation.
+    fn default_push_entity(&self, entity: &dyn Entity) {
         if self
             .as_living_entity()
             .is_some_and(LivingEntity::is_sleeping)

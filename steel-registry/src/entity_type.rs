@@ -21,6 +21,59 @@ pub enum MobCategory {
 }
 
 impl MobCategory {
+    /// Number of categories, for tables indexed by category.
+    pub const COUNT: usize = 8;
+
+    /// Categories the natural spawner fills, in vanilla order.
+    pub const SPAWNING: [Self; 7] = [
+        Self::Monster,
+        Self::Creature,
+        Self::Ambient,
+        Self::Axolotls,
+        Self::UndergroundWaterCreature,
+        Self::WaterCreature,
+        Self::WaterAmbient,
+    ];
+
+    /// Returns the serialized name used by spawn settings.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Monster => "monster",
+            Self::Creature => "creature",
+            Self::Ambient => "ambient",
+            Self::Axolotls => "axolotls",
+            Self::UndergroundWaterCreature => "underground_water_creature",
+            Self::WaterCreature => "water_creature",
+            Self::WaterAmbient => "water_ambient",
+            Self::Misc => "misc",
+        }
+    }
+
+    /// Returns the mob cap per 17 by 17 chunk area, or `None` when uncapped.
+    #[must_use]
+    pub const fn max_instances_per_chunk(self) -> Option<i32> {
+        match self {
+            Self::Monster => Some(70),
+            Self::Creature => Some(10),
+            Self::Ambient => Some(15),
+            Self::Axolotls | Self::UndergroundWaterCreature | Self::WaterCreature => Some(5),
+            Self::WaterAmbient => Some(20),
+            Self::Misc => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_friendly(self) -> bool {
+        !matches!(self, Self::Monster)
+    }
+
+    /// Persistent categories only get a natural spawn attempt every few hundred ticks.
+    #[must_use]
+    pub const fn is_persistent(self) -> bool {
+        matches!(self, Self::Creature | Self::Misc)
+    }
+
     #[must_use]
     pub const fn despawn_distance(self) -> i32 {
         match self {

@@ -599,10 +599,12 @@ pub trait Mob: LivingEntity + Leashable {
 
     fn check_spawn_obstruction(&self, world: &Arc<World>) -> bool {
         let aabb = self.bounding_box();
-        if aabb_contains_any_liquid(world, aabb) {
-            return false;
-        }
+        !aabb_contains_any_liquid(world, aabb) && self.is_unobstructed(world)
+    }
 
+    /// Returns whether no other entity that blocks building touches this mob.
+    fn is_unobstructed(&self, world: &Arc<World>) -> bool {
+        let aabb = self.bounding_box();
         !world.has_entity_in_aabb_matching(&aabb, |entity| {
             entity.id() != self.id()
                 && !entity.is_removed()

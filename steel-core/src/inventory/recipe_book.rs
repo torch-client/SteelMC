@@ -1,7 +1,7 @@
 //! Recipe-book and recipe-property packets sent to joining players.
 //!
-//! Every displayable recipe is sent as unlocked. Recipe placement from the
-//! book is not handled yet, so the book only shows recipes.
+//! Every displayable recipe is sent as unlocked. Clicks on a recipe are handled
+//! in [`place_recipe`](super::place_recipe).
 
 use std::sync::OnceLock;
 
@@ -24,11 +24,27 @@ use steel_registry::recipe::{
 use steel_registry::{REGISTRY, RegistryEntry, TaggedRegistryExt, vanilla_items};
 use steel_utils::Identifier;
 
-static PACKETS: OnceLock<(CUpdateRecipes, CRecipeBookAdd)> = OnceLock::new();
+struct RecipeBook {
+    properties: CUpdateRecipes,
+    book: CRecipeBookAdd,
+    /// The recipe behind each book entry, indexed by display id.
+    recipes: Vec<UntypedRecipeRef>,
+}
+
+static BOOK: OnceLock<RecipeBook> = OnceLock::new();
 
 /// Returns the recipe property sets and stonecutter list, then the full recipe book.
 pub fn recipe_packets() -> (CUpdateRecipes, CRecipeBookAdd) {
-    PACKETS.get_or_init(build).clone()
+    let book = BOOK.get_or_init(build);
+    (book.properties.clone(), book.book.clone())
+}
+
+/// Returns the recipe and layout the client knows by this display id.
+pub fn recipe_by_display_id(id: i32) -> Option<(UntypedRecipeRef, &'static RecipeDisplay)> {
+    let book = BOOK.get_or_init(build);
+    let index = usize::try_from(id).ok()?;
+    let recipe = *book.recipes.get(index)?;
+    Some((recipe, &book.book.entries.get(index)?.contents.display))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -320,7 +336,7 @@ fn properties(recipe: UntypedRecipeRef) -> Option<&'static RecipeProperties> {
     recipe.data().properties()
 }
 
-fn build() -> (CUpdateRecipes, CRecipeBookAdd) {
+fn build() -> RecipeBook {
     const PROPERTY_SETS: [&str; 7] = [
         "smithing_base",
         "smithing_template",
@@ -334,6 +350,7 @@ fn build() -> (CUpdateRecipes, CRecipeBookAdd) {
         PROPERTY_SETS.iter().map(|key| (*key, Vec::new())).collect();
     let mut stonecutter_recipes = Vec::new();
     let mut entries = Vec::new();
+    let mut recipes = Vec::new();
     let mut groups: FxHashMap<&str, usize> = FxHashMap::default();
 
     for recipe in REGISTRY.recipes.iter() {
@@ -380,6 +397,7 @@ fn build() -> (CUpdateRecipes, CRecipeBookAdd) {
         });
 
         for display in displays(recipe, kind) {
+            recipes.push(recipe);
             entries.push(RecipeBookAddEntry {
                 contents: RecipeDisplayEntry {
                     id: entries.len(),
@@ -403,14 +421,15 @@ fn build() -> (CUpdateRecipes, CRecipeBookAdd) {
             )
         })
         .collect();
-    (
-        CUpdateRecipes {
+    RecipeBook {
+        properties: CUpdateRecipes {
             property_sets,
             stonecutter_recipes,
         },
-        CRecipeBookAdd {
+        book: CRecipeBookAdd {
             entries,
             replace: true,
         },
-    )
+        recipes,
+    }
 }

@@ -9,10 +9,12 @@
 use std::sync::Arc;
 
 use crate::inventory::container::{CraftingContainer, ResultContainer};
+use crate::inventory::place_recipe::RecipeGrid;
 use crate::inventory::prelude::*;
 use crate::inventory::slots::CraftingHandler;
 use crate::player::player_inventory::PlayerInventory;
 use steel_registry::item_stack::ItemStack;
+use steel_registry::recipe::vanilla_recipe_types;
 use steel_registry::vanilla_blocks;
 use steel_registry::vanilla_menu_types;
 use steel_utils::BlockPos;
@@ -53,6 +55,7 @@ pub fn crafting(inventory: Shared<PlayerInventory>, container_id: u8, block_pos:
     builder.build(CraftingKind {
         result_container,
         result,
+        grid,
         block_pos,
         handler,
     })
@@ -64,6 +67,8 @@ pub struct CraftingKind {
     result_container: Shared<ResultContainer>,
     /// The result (slot 0).
     result: Section,
+    /// The 3x3 grid (slots 1-9).
+    grid: Section,
     /// The crafting table block position.
     block_pos: BlockPos,
     handler: CraftingHandler,
@@ -77,6 +82,16 @@ unsafe impl steel_utils::DowncastType for CraftingKind {
 }
 
 impl MenuKind for CraftingKind {
+    fn recipe_grid(&self) -> Option<RecipeGrid> {
+        Some(RecipeGrid {
+            station: vanilla_recipe_types::CRAFTING.entry(),
+            width: 3,
+            height: 3,
+            input: self.grid,
+            furnace: None,
+        })
+    }
+
     /// Prevents taking from the result slot during pickup-all.
     fn can_take_item_for_pick_all(&self, _carried: &ItemStack, slot_index: usize) -> bool {
         !self.result.contains(slot_index)

@@ -1411,8 +1411,11 @@ impl Entity for Player {
 
     fn ride_tick(self: Arc<Self>) {
         let pre = self.position();
-        if self.wants_to_stop_riding() && self.is_passenger() {
+        if self.wants_to_stop_riding()
+            && let Some(vehicle) = self.vehicle()
+        {
             self.stop_riding();
+            self.move_to_dismount_location(vehicle.as_ref());
         } else {
             Arc::clone(&self).default_ride_tick();
             self.reset_fall_distance();

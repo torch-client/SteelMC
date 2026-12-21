@@ -4,32 +4,36 @@ use std::{
 };
 
 use glam::DVec3;
+use rand::Rng;
 use simdnbt::{borrow, owned};
 use steel_macros::entity_behavior;
 use steel_math::trig;
 use steel_math::{RAD_TO_DEG_F64, angle::DEGREE_90, vector};
+use steel_registry::blocks::block_state_ext::BlockStateExt as _;
+use steel_registry::fluid::FluidStateExt as _;
 use steel_registry::{
     entity_data::{EntityPose, ParticleData},
     entity_type::{EntityAttachments, EntityDimensions, EntityTypeRef},
     sound_event::SoundEventRef,
-    sound_events, vanilla_attributes, vanilla_damage_types,
+    sound_events, vanilla_attributes, vanilla_blocks, vanilla_damage_types,
     vanilla_entity_data::SquidEntityData,
     vanilla_mob_effects::LEVITATION,
     vanilla_particle_types,
 };
 use steel_utils::{
-    DowncastType, DowncastTypeKey, entity_events, locks::SyncMutex, types::InteractionHand,
+    BlockPos, DowncastType, DowncastTypeKey, entity_events, locks::SyncMutex,
+    types::InteractionHand,
 };
 
 use crate::{
     behavior::InteractionResult,
     entity::{
         AgeableMob, AgeableMobBase, Entity, EntityBase, EntityBaseLoad, EntitySyncedData,
-        LivingEntity, LivingEntityBase, Mob, MobBase, PathfinderMob, SharedEntity,
+        LivingEntity, LivingEntityBase, Mob, MobBase, PathfinderMob, SharedEntity, SpawnRule,
         ai::goal::SquidRandomMovementGoal,
     },
     physics::{MoveResult, MoverType},
-    world::{DifficultyInstance, World},
+    world::{DifficultyInstance, LevelReader, World},
 };
 use crate::{
     entity::{
@@ -41,6 +45,8 @@ use crate::{
 };
 
 const SQUID_DEFAULT_HEALTH: f64 = 10.0;
+/// How far below sea level squids still spawn.
+const SPAWN_DEPTH_BELOW_SEA_LEVEL: i32 = 13;
 
 const SQUID_BABY_WIDTH: f32 = 0.5;
 const SQUID_BABY_HEIGHT: f32 = 0.5;
@@ -67,10 +73,10 @@ const SQUID_MOVEMENT_THRESHOLD: f64 = 1.0e-5;
 const SQUID_TENTICLE_SCALE_MOVEMENT_THRESHOLD: f32 = 7.5;
 
 // TODO(ageable-water-creature): vanilla `Squid extends AgeableWaterCreature`.
-// Still missing from that layer: `checkSpawnObstruction`.
-// Functions `getAmbientSoundInterval` and `getBaseExperienceReward` sit on this
-// entity until the trait exists; `Dolphin` is the only other consumer.
-#[entity_behavior(class = "Squid")]
+// Functions `getAmbientSoundInterval`, `getBaseExperienceReward`, `checkSpawnObstruction` and
+// the surface spawn rule sit on this entity until the trait exists; `Dolphin` is the only
+// other consumer.
+#[entity_behavior(class = "Squid", spawn_rule)]
 /// Vanilla Squid entity
 pub struct SquidEntity {
     base: EntityBase,
@@ -98,6 +104,25 @@ unsafe impl DowncastType for SquidEntity {
 }
 
 impl SquidEntity {
+    pub(crate) const SPAWN_RULE: SpawnRule = Self::check_surface_spawn_rules;
+
+    /// Squids spawn with water above and below, near the sea surface.
+    fn check_surface_spawn_rules(
+        _entity_type: EntityTypeRef,
+        level: &dyn LevelReader,
+        _spawn_reason: EntitySpawnReason,
+        pos: BlockPos,
+        _random: &mut dyn Rng,
+    ) -> bool {
+        let sea_level = level.sea_level();
+        (sea_level - SPAWN_DEPTH_BELOW_SEA_LEVEL..=sea_level).contains(&pos.y())
+            && level
+                .get_block_state(pos.below())
+                .get_fluid_state()
+                .is_water()
+            && level.get_block_state(pos.above()).get_block() == &vanilla_blocks::WATER
+    }
+
     /// Creates a new Squid entity
     #[must_use]
     pub fn new(entity_type: EntityTypeRef, id: i32, position: DVec3, world: Weak<World>) -> Self {
@@ -456,6 +481,11 @@ impl AgeableMob for SquidEntity {
 }
 
 impl Mob for SquidEntity {
+    /// Skips the liquid check that would keep water mobs out of water.
+    fn check_spawn_obstruction(&self, world: &Arc<World>) -> bool {
+        self.is_unobstructed(world)
+    }
+
     fn mob_base(&self) -> &MobBase {
         &self.mob_base
     }
