@@ -47,4 +47,13 @@ impl DomainEntityDirectory {
             .filter_map(Weak::upgrade)
             .find_map(|world| world.get_entity_by_uuid(uuid))
     }
+
+    /// Returns the domain's primary world, the only one that owns the game time.
+    pub(crate) fn primary_world(&self) -> Option<Arc<World>> {
+        self.worlds
+            .read()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|world| world.level_data.read().owns_game_time())
+    }
 }

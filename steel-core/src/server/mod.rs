@@ -97,7 +97,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32};
 use std::{
     collections::BTreeSet,
     io, mem,
-    sync::{Arc, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 #[cfg(feature = "encryption")]
@@ -286,6 +286,7 @@ pub async fn test_server_with_worlds_and_config(
         jobs: ServerJobQueue::new(),
         player_data_storage,
         player_permission_states: SyncRwLock::new(player_permission_states),
+        unused_permission_states: SyncMutex::new(PermissionSubjectIndex::new()),
         player_permission_updates: AsyncMutex::new(()),
         known_players: SyncMutex::new(KnownPlayerCacheState::new(KnownPlayers::new())),
         known_player_save_idle: Notify::new(),
@@ -297,6 +298,8 @@ pub async fn test_server_with_worlds_and_config(
         pending_player_disconnects: PlayerDisconnectQueue::new(),
         autosave_writes: Arc::new(AsyncMutex::new(())),
         save_requested: AtomicBool::new(false),
+        force_game_mode: AtomicBool::new(false),
+        singleplayer_owner: OnceLock::new(),
         pending_world_changes: SyncMutex::new(Vec::new()),
         pending_domain_switches: SyncMutex::new(Vec::new()),
         player_idle_timeout: AtomicI32::new(0),
@@ -471,6 +474,7 @@ impl<E> From<io::Error> for PlayerPermissionUpdateError<E> {
     }
 }
 
+mod force_game_mode;
 mod permissions;
 
 #[cfg(test)]
@@ -544,6 +548,8 @@ pub struct Server {
     pub player_data_storage: PlayerDataStorage,
     /// Persisted permission state indexed by player UUID.
     player_permission_states: SyncRwLock<PermissionSubjectIndex>,
+    /// Saved states without effect; see [`Server::use_saved_permissions_only_for`].
+    unused_permission_states: SyncMutex<PermissionSubjectIndex>,
     /// Serializes persistence and cache publication for player permission edits.
     player_permission_updates: AsyncMutex<()>,
     /// Player identities and coalesced persistence state.
@@ -565,6 +571,10 @@ pub struct Server {
     autosave_writes: Arc<AsyncMutex<()>>,
     /// Set by [`Server::request_save`]; the next tick starts an autosave.
     save_requested: AtomicBool,
+    /// Set by [`Server::set_force_game_mode`].
+    force_game_mode: AtomicBool,
+    /// Set by [`Server::set_singleplayer_owner`].
+    singleplayer_owner: OnceLock<Uuid>,
     /// Queued world changes to process after the tick.
     pub pending_world_changes: SyncMutex<Vec<(SharedEntity, WorldChangeRequest)>>,
     /// Queued domain switches to process after world ticks.
@@ -923,6 +933,7 @@ impl Server {
             jobs: ServerJobQueue::new(),
             player_data_storage,
             player_permission_states: SyncRwLock::new(player_permission_states),
+            unused_permission_states: SyncMutex::new(PermissionSubjectIndex::new()),
             player_permission_updates: AsyncMutex::new(()),
             known_players: SyncMutex::new(KnownPlayerCacheState::new(known_players)),
             known_player_save_idle: Notify::new(),
@@ -934,6 +945,8 @@ impl Server {
             pending_player_disconnects: PlayerDisconnectQueue::new(),
             autosave_writes: Arc::new(AsyncMutex::new(())),
             save_requested: AtomicBool::new(false),
+            force_game_mode: AtomicBool::new(false),
+            singleplayer_owner: OnceLock::new(),
             pending_world_changes: SyncMutex::new(vec![]),
             pending_domain_switches: SyncMutex::new(vec![]),
         })

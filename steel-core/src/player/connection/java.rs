@@ -14,14 +14,14 @@ use steel_protocol::packets::game::{
     SAcceptTeleportation, SAttack, SChangeDifficulty, SChangeGameMode, SChat, SChatAck,
     SChatCommand, SChatCommandSigned, SChatSessionUpdate, SChunkBatchReceived, SClientCommand,
     SClientTickEnd, SCommandSuggestion, SContainerButtonClick, SContainerClick, SContainerClose,
-    SContainerSlotStateChanged, SInteract, SMovePlayer, SMovePlayerPos, SMovePlayerPosRot,
-    SMovePlayerRot, SMovePlayerStatusOnly, SMoveVehicle, SPaddleBoat, SPickItemFromBlock,
-    SPlaceRecipe, SPlayerAbilities, SPlayerAction, SPlayerCommand, SPlayerInput, SPlayerLoad,
+    SContainerSlotStateChanged, SInteract, SLockDifficulty, SMovePlayer, SMovePlayerPos,
+    SMovePlayerPosRot, SMovePlayerRot, SMovePlayerStatusOnly, SMoveVehicle, SPaddleBoat,
+    SPickItemFromBlock, SPlaceRecipe, SPlayerAbilities, SPlayerAction, SPlayerCommand, SPlayerInput, SPlayerLoad,
     SPunch, SRenameItem, SSeenAdvancement, SSetBeacon, SSetCarriedItem, SSetCreativeModeSlot,
-    SSignUpdate, SSpectatorAction, SUseItem, SUseItemOn,
+    SSetGameRule, SSignUpdate, SSpectatorAction, SUseItem, SUseItemOn,
 };
 
-use crate::command::handle_client_request;
+use crate::command::{handle_client_request, handle_set_game_rules};
 use crate::player::connection::NetworkConnection;
 use crate::player::{Player, PlayerSession};
 use crate::server::Server;
@@ -116,6 +116,8 @@ enum ScheduledPlayPacketKind {
     ClientCommand(SClientCommand),
     ChangeGameMode(SChangeGameMode),
     ChangeDifficulty(SChangeDifficulty),
+    LockDifficulty(SLockDifficulty),
+    SetGameRule(SSetGameRule),
     UpdateSelectedTab(SSeenAdvancement),
 }
 
@@ -222,6 +224,8 @@ impl ScheduledPlayPacket {
             | ScheduledPlayPacketKind::SpectatorAction(_)
             | ScheduledPlayPacketKind::ChangeGameMode(_)
             | ScheduledPlayPacketKind::ChangeDifficulty(_)
+            | ScheduledPlayPacketKind::LockDifficulty(_)
+            | ScheduledPlayPacketKind::SetGameRule(_)
             | ScheduledPlayPacketKind::UpdateSelectedTab(_) => ScheduledPacketExecution::Serialized,
             // Combat spans source and target state, custom payloads have no constrained resource
             // contract, and the unimplemented menu handlers have no auditable transaction yet.
@@ -348,6 +352,12 @@ impl ScheduledPlayPacket {
             }
             ScheduledPlayPacketKind::ChangeDifficulty(packet) => {
                 player.handle_change_difficulty(packet.difficulty);
+            }
+            ScheduledPlayPacketKind::LockDifficulty(packet) => {
+                player.handle_lock_difficulty(packet.locked);
+            }
+            ScheduledPlayPacketKind::SetGameRule(packet) => {
+                handle_set_game_rules(&player, server, &packet.entries);
             }
             ScheduledPlayPacketKind::UpdateSelectedTab(packet) => {
                 player.handle_seen_advancement(packet);
@@ -824,6 +834,12 @@ impl JavaConnection {
             )),
             play::S_CHANGE_DIFFICULTY => scheduled(ScheduledPlayPacketKind::ChangeDifficulty(
                 SChangeDifficulty::read_packet(data)?,
+            )),
+            play::S_LOCK_DIFFICULTY => scheduled(ScheduledPlayPacketKind::LockDifficulty(
+                SLockDifficulty::read_packet(data)?,
+            )),
+            play::S_SET_GAME_RULE => scheduled(ScheduledPlayPacketKind::SetGameRule(
+                SSetGameRule::read_packet(data)?,
             )),
             play::S_SEEN_ADVANCEMENTS => scheduled(ScheduledPlayPacketKind::UpdateSelectedTab(
                 SSeenAdvancement::read_packet(data)?,

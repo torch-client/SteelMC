@@ -308,6 +308,19 @@ pub(crate) fn aabb_contains_any_liquid(world: &Arc<World>, aabb: WorldAabb) -> b
     })
 }
 
+fn aabb_contains_block(
+    world: &Arc<World>,
+    aabb: WorldAabb,
+    predicate: &dyn Fn(BlockStateId) -> bool,
+) -> bool {
+    (aabb.min_x().floor() as i32..aabb.max_x().ceil() as i32).any(|x| {
+        (aabb.min_y().floor() as i32..aabb.max_y().ceil() as i32).any(|y| {
+            (aabb.min_z().floor() as i32..aabb.max_z().ceil() as i32)
+                .any(|z| predicate(world.get_block_state(BlockPos::new(x, y, z))))
+        })
+    })
+}
+
 enum BlockEffectSegmentResult {
     Complete(i32),
     IterationLimit,
@@ -925,8 +938,9 @@ pub(crate) use registry::SpawnRule;
 pub use registry::{ENTITIES, EntityLoadRequest, EntityRegistry, init_entities};
 pub(crate) use spawn::{
     AgeableMobGroupData, EntitySpawnError, EntitySpawnPlacement, EntitySpawnReason,
-    EntitySpawnRequest, SpawnGroupData, add_spawned_entity, apply_implicit_item_stack_components,
-    apply_item_stack_components, create_entity_instance, load_entity_recursive_owned, spawn_entity,
+    EntitySpawnRequest, SpawnGroupData, ZombieGroupData, add_spawned_entity,
+    apply_implicit_item_stack_components, apply_item_stack_components, create_entity_instance,
+    finalize_mob_spawn, load_entity_recursive_owned, spawn_entity,
 };
 pub(crate) use spawn_placements::SpawnPlacements;
 pub(crate) use storage::{EntityStorage, EntityStorageAddResult};

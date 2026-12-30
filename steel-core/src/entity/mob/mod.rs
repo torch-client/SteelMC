@@ -17,7 +17,9 @@ use glam::DVec3;
 use simdnbt::borrow::NbtCompound as BorrowedNbtCompoundView;
 use simdnbt::owned::{NbtCompound, NbtTag};
 use steel_math::trig;
-use steel_math::{DEG_TO_RAD, DEGREE_90, DEGREE_360, RAD_TO_DEG, fast_floor, wrap_degrees};
+use steel_math::{
+    DEG_TO_RAD, DEGREE_90, DEGREE_360, RAD_TO_DEG, RAD_TO_DEG_F64, fast_floor, wrap_degrees,
+};
 use steel_protocol::packets::game::CTakeItemEntity;
 use steel_registry::attribute::AttributeRef;
 use steel_registry::blocks::block_state_ext::BlockStateExt as _;
@@ -29,6 +31,7 @@ use steel_registry::item_stack::ItemStack;
 use steel_registry::items::ItemRef;
 use steel_registry::sound_event::SoundEventRef;
 use steel_registry::vanilla_block_tags::BlockTag;
+use steel_registry::vanilla_enchantment_tags::EnchantmentTag;
 use steel_registry::{
     REGISTRY, RegistryExt, TaggedRegistryExt, vanilla_attributes, vanilla_damage_types,
     vanilla_entities, vanilla_entity_type_tags::EntityTypeTag, vanilla_game_events,
@@ -37,6 +40,7 @@ use steel_registry::{
 use steel_utils::locks::SyncMutex;
 use steel_utils::nbt::NbtNumeric as _;
 use steel_utils::nbt::NbtValueInput as _;
+use steel_utils::random::legacy_random::LegacyRandom;
 use steel_utils::types::{Difficulty, InteractionHand};
 use steel_utils::{
     BlockPos, ChunkPos, Downcast as _, Identifier, TICKS_PER_SECOND, WorldAabb, axis::Axis,
@@ -64,6 +68,7 @@ use crate::entity::{
 use crate::inventory::equipment::EquipmentSlot;
 use crate::physics::MoveResult;
 use crate::player::Player;
+use crate::special_dates::is_halloween;
 use crate::world::game_event::GameEventContext;
 use crate::world::{DifficultyInstance, LevelReader, World};
 
@@ -92,6 +97,12 @@ const WEARING_ARMOR_UPGRADE_MATERIAL_CHANCE: f32 = 0.1087;
 const WEARING_ARMOR_UPGRADE_MATERIAL_ATTEMPTS: i32 = 3;
 const HARD_ARMOR_PARTIAL_CHANCE: f32 = 0.1;
 const OTHER_ARMOR_PARTIAL_CHANCE: f32 = 0.25;
+const SPAWNED_WEAPON_ENCHANT_CHANCE: f32 = 0.25;
+const SPAWNED_ARMOR_ENCHANT_CHANCE: f32 = 0.5;
+const SPAWNED_ENCHANT_MIN_COST: i32 = 5;
+const SPAWNED_ENCHANT_MAX_COST_SPAN: i32 = 17;
+const HALLOWEEN_PUMPKIN_CHANCE: f32 = 0.25;
+const HALLOWEEN_JACK_O_LANTERN_CHANCE: f32 = 0.1;
 /// Vanilla `Mob.ITEM_PICKUP_REACH`: the per-axis distance the item-pickup search
 /// box is inflated by when a mob looks for nearby dropped items to collect.
 const ITEM_PICKUP_REACH: DVec3 = DVec3::new(1.0, 0.0, 1.0);
@@ -369,8 +380,11 @@ pub trait Mob: LivingEntity + Leashable {
     fn set_mob_flags(&self, flags: i8);
 
     /// Returns whether the entity-specific spawn predicate accepts this spawn.
+    ///
+    /// Vanilla `PathfinderMob` refuses positions it would avoid walking to; other mobs accept any.
     fn check_spawn_rules(&self, _world: &Arc<World>, _reason: EntitySpawnReason) -> bool {
-        true
+        self.as_pathfinder_mob()
+            .is_none_or(|mob| mob.get_walk_target_value(self.block_position()) >= 0.0)
     }
 
     /// Sets the vanilla baby state. Vanilla `Mob.setBaby` is a no-op; ageable
@@ -553,9 +567,56 @@ pub trait Mob: LivingEntity + Leashable {
         group_data
     }
 
+    /// Puts a freshly finalized mob on a mount, or gives it a rider.
+    ///
+    /// Runs after [`Self::finalize_spawn`], which has no shared handle to ride with.
+    fn set_up_spawn_riding(
+        &self,
+        _entity: &SharedEntity,
+        _world: &Arc<World>,
+        _difficulty: DifficultyInstance,
+        _group_data: Option<SpawnGroupData>,
+    ) {
+    }
+
     /// Gives this mob vanilla's difficulty-scaled default armor.
     fn populate_default_equipment_slots(&self, difficulty: DifficultyInstance) {
         populate_default_equipment_slots_default(self, difficulty);
+    }
+
+    /// Rolls enchantments for the weapon and armor this mob spawned with.
+    fn populate_default_equipment_enchantments(&self, difficulty: DifficultyInstance) {
+        enchant_spawned_equipment(
+            self,
+            EquipmentSlot::MainHand,
+            SPAWNED_WEAPON_ENCHANT_CHANCE,
+            difficulty,
+        );
+        for slot in EquipmentSlot::ARMOR_SLOTS {
+            enchant_spawned_equipment(self, slot, SPAWNED_ARMOR_ENCHANT_CHANCE, difficulty);
+        }
+    }
+
+    /// Puts an item in a slot without the equip sound, as spawn setup does.
+    fn set_spawn_equipment(&self, slot: EquipmentSlot, item: ItemStack) {
+        self.living_base().equipment().lock().set(slot, item);
+    }
+
+    /// Gives a bare-headed mob its chance of a pumpkin on Halloween.
+    fn equip_halloween_pumpkin(&self) {
+        if self.has_item_in_slot(EquipmentSlot::Head)
+            || !is_halloween()
+            || rand::random::<f32>() >= HALLOWEEN_PUMPKIN_CHANCE
+        {
+            return;
+        }
+        let pumpkin = if rand::random::<f32>() < HALLOWEEN_JACK_O_LANTERN_CHANCE {
+            &vanilla_items::JACK_O_LANTERN
+        } else {
+            &vanilla_items::CARVED_PUMPKIN
+        };
+        self.set_spawn_equipment(EquipmentSlot::Head, ItemStack::new(pumpkin));
+        self.set_equipment_drop_chance(EquipmentSlot::Head, 0.0);
     }
 
     /// Creates a replacement or split mob and transfers state according to `params`.
@@ -1518,6 +1579,21 @@ pub trait Mob: LivingEntity + Leashable {
             .set_wanted_position(position, speed_modifier);
     }
 
+    /// Turns this mob straight toward `target`, by at most the given angles.
+    fn turn_towards(&self, target: &dyn Entity, max_yaw: f32, max_pitch: f32) {
+        let delta = target.position() - self.position();
+        let delta_y = target.get_eye_y() - self.get_eye_y();
+        let horizontal = delta.x.hypot(delta.z);
+        let wanted_yaw =
+            (trig::atan2(delta.z, delta.x) * RAD_TO_DEG_F64) as f32 - DEGREE_90;
+        let wanted_pitch = -(trig::atan2(delta_y, horizontal) * RAD_TO_DEG_F64) as f32;
+        let (yaw, pitch) = self.rotation();
+        self.set_rotation((
+            rotate_towards(yaw, wanted_yaw, max_yaw),
+            rotate_towards(pitch, wanted_pitch, max_pitch),
+        ));
+    }
+
     fn jump_control_jump(&self) {
         self.mob_base().controls().lock().jump_control.jump();
     }
@@ -1979,6 +2055,37 @@ pub(crate) fn populate_default_equipment_slots_default<M: Mob + ?Sized>(
             .lock()
             .set(slot, ItemStack::new(item));
     }
+}
+
+/// Enchants one spawned item with vanilla's `mob_spawn_equipment` provider.
+fn enchant_spawned_equipment<M: Mob + ?Sized>(
+    mob: &M,
+    slot: EquipmentSlot,
+    chance: f32,
+    difficulty: DifficultyInstance,
+) {
+    let mut item = mob.equipment_in_slot(slot);
+    let multiplier = difficulty.special_multiplier();
+    if item.is_empty() || rand::random::<f32>() >= chance * multiplier {
+        return;
+    }
+
+    let max_cost =
+        SPAWNED_ENCHANT_MIN_COST + (multiplier * SPAWNED_ENCHANT_MAX_COST_SPAN as f32) as i32;
+    let cost = rand::random_range(SPAWNED_ENCHANT_MIN_COST..=max_cost);
+    let mut random = LegacyRandom::from_seed(rand::random());
+    let enchantments = enchantment_helper::select_enchantment(
+        &mut random,
+        &item,
+        cost,
+        REGISTRY
+            .enchantments
+            .iter_tag(&EnchantmentTag::ON_MOB_SPAWN_EQUIPMENT),
+    );
+    for instance in enchantments {
+        item.upgrade_enchantment(instance.enchantment.key.clone(), instance.level);
+    }
+    mob.set_spawn_equipment(slot, item);
 }
 
 // Blanket implementation for all mobs to implement `Leashable`

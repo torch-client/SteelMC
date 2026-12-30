@@ -38,6 +38,16 @@ impl World {
         self.broadcast_to_all(CChangeDifficulty { difficulty, locked });
     }
 
+    /// Locks or unlocks the level difficulty and broadcasts the change to its players.
+    pub(crate) fn set_difficulty_locked(&self, locked: bool) {
+        let difficulty = {
+            let mut level_data = self.level_data.write();
+            level_data.data_mut().difficulty_locked = locked;
+            level_data.data().difficulty
+        };
+        self.broadcast_to_all(CChangeDifficulty { difficulty, locked });
+    }
+
     /// Returns the default game mode for first-visit players in this world.
     #[must_use]
     pub fn default_gamemode(&self) -> GameType {

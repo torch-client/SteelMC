@@ -1,5 +1,6 @@
 //! Shared hostile-mob markers, behavior, and spawn rules.
 
+use rand::Rng;
 use steel_protocol::packets::game::SoundSource;
 use steel_registry::dimension_type::MonsterSpawnLightLevel;
 use steel_registry::entity_type::EntityTypeRef;
@@ -8,6 +9,7 @@ use steel_registry::sound_events;
 use steel_registry::vanilla_game_rules::MOB_DROPS;
 use steel_utils::BlockPos;
 use steel_utils::random::Random;
+use steel_utils::random::legacy_random::LegacyRandom;
 use steel_utils::types::Difficulty;
 
 use crate::chunk::light::{LightLayer, MAX_LIGHT_LEVEL};
@@ -143,6 +145,27 @@ pub trait Monster: PathfinderMob + Enemy {
             && (spawn_reason.ignores_light_requirements()
                 || Self::is_dark_enough_to_spawn(level, pos, random))
             && <Self as Mob>::check_mob_spawn_rules(entity_type, level, spawn_reason, pos)
+    }
+
+    /// [`Self::check_monster_spawn_rules`] in the shape of a registered
+    /// [`SpawnRule`](crate::entity::SpawnRule).
+    ///
+    /// Chunk generation never places monsters, so a reader without a live world rejects them.
+    fn check_dark_spawn_rules(
+        entity_type: EntityTypeRef,
+        level: &dyn LevelReader,
+        spawn_reason: EntitySpawnReason,
+        pos: BlockPos,
+        random: &mut dyn Rng,
+    ) -> bool
+    where
+        Self: Sized,
+    {
+        let Some(world) = level.live_world() else {
+            return false;
+        };
+        let mut random = LegacyRandom::from_seed(random.next_u64());
+        Self::check_monster_spawn_rules(entity_type, world, spawn_reason, pos, &mut random)
     }
 
     /// Checks difficulty and the spawn surface without a light requirement.

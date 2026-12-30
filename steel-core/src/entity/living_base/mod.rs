@@ -29,7 +29,7 @@ use steel_registry::vanilla_mob_effects;
 use steel_utils::locks::{IntoShared, Shared, SyncMutex};
 use steel_utils::nbt::NbtValueInput as _;
 use steel_utils::types::InteractionHand;
-use steel_utils::{BlockPos, Identifier, UuidExt as _};
+use steel_utils::{BlockPos, Identifier, TICKS_PER_SECOND, UuidExt as _};
 use uuid::Uuid;
 
 use crate::behavior::MOB_EFFECT_BEHAVIORS;
@@ -46,6 +46,8 @@ pub const DEATH_DURATION: i32 = 20;
 pub const HURT_DURATION_TICKS: i32 = 10;
 /// Vanilla default `SwingAnimation` duration in ticks.
 pub const DEFAULT_SWING_DURATION: i32 = 6;
+/// At this many stuck arrows the next one falls out immediately.
+const MAX_STUCK_ARROWS: i32 = 30;
 const MIN_EFFECT_AMPLIFIER: i32 = 0;
 const MAX_EFFECT_AMPLIFIER: i32 = 255;
 const SPRINT_SPEED_MODIFIER_AMOUNT: f64 = 0.3;
@@ -697,6 +699,7 @@ struct LivingEntityState {
     last_hurt_by_mob_timestamp: i32,
     last_hurt_mob: Option<WeakEntity>,
     last_hurt_mob_timestamp: i32,
+    remove_arrow_time: i32,
     absorption_amount: f32,
     skip_drop_experience: bool,
     death_time: i32,
@@ -735,6 +738,7 @@ impl LivingEntityState {
             last_hurt_by_mob_timestamp: 0,
             last_hurt_mob: None,
             last_hurt_mob_timestamp: 0,
+            remove_arrow_time: 0,
             absorption_amount: 0.0,
             skip_drop_experience: false,
             death_time: 0,
@@ -1849,6 +1853,16 @@ impl LivingEntityBase {
         let mut state = self.state.lock();
         state.last_hurt_mob = weak_living_entity(target);
         state.last_hurt_mob_timestamp = tick_count;
+    }
+
+    /// Ticks the stuck-arrow timer. Returns `true` when one arrow falls out.
+    pub fn tick_remove_arrow_time(&self, arrow_count: i32) -> bool {
+        let mut state = self.state.lock();
+        if state.remove_arrow_time <= 0 {
+            state.remove_arrow_time = TICKS_PER_SECOND * (MAX_STUCK_ARROWS - arrow_count);
+        }
+        state.remove_arrow_time -= 1;
+        state.remove_arrow_time <= 0
     }
 
     /// Ticks vanilla last-hurt-by-player memory.

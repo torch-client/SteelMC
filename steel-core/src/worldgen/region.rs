@@ -35,6 +35,7 @@ use crate::chunk::{
     chunk_pyramid::ChunkStep,
     full_chunk::FullChunkRef,
     heightmap::{Heightmap, HeightmapType},
+    light::LightLayer,
     section::{SectionHolder, SectionWriteGuard, Sections},
     status::ChunkStatus,
 };
@@ -1505,13 +1506,26 @@ impl LevelReader for WorldGenRegion<'_> {
     }
 
     fn raw_brightness(&self, pos: BlockPos, sky_darkening: u8) -> u8 {
-        let sky_light = if self.context.world().dimension_type.has_skylight {
-            15_u8.saturating_sub(sky_darkening)
+        let has_skylight = self.context.world().dimension_type.has_skylight;
+        // The Spawn step follows Light, which finished only the center chunk.
+        let (sky_light, block_light) = if self.step.target_status == ChunkStatus::Spawn
+            && ChunkPos::from_block_pos(pos) == self.center
+        {
+            let ChunkPos(center) = self.center;
+            self.with_cached_chunk(center.x, center.y, ChunkStatus::Light, |chunk| {
+                let light = chunk.chunk.light();
+                let sky_light = if has_skylight {
+                    light.get_light_value(LightLayer::Sky, pos)
+                } else {
+                    0
+                };
+                (sky_light, light.get_light_value(LightLayer::Block, pos))
+            })
         } else {
-            0
+            (if has_skylight { 15 } else { 0 }, self.block_light_at(pos))
         };
 
-        sky_light.max(self.block_light_at(pos))
+        sky_light.saturating_sub(sky_darkening).max(block_light)
     }
 
     fn can_see_sky(&self, pos: BlockPos) -> bool {

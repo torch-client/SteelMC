@@ -20,7 +20,10 @@ pub use api::{
 pub use execution::CommandSuspensionOrder;
 
 pub(crate) use builtins::{
-    create_registered_dispatcher, gamemode::handle_client_request, player_can_change_difficulty,
+    create_registered_dispatcher,
+    gamemode::{handle_client_request, player_can_use_client_switcher},
+    gamerule::{handle_set_game_rules, player_can_change_game_rules},
+    player_can_change_difficulty,
 };
 pub(crate) use protocol::{command_suggestions_packet, command_tree_packet};
 pub use queue::CommandQueueFull;

@@ -237,8 +237,10 @@ async fn test_server_with_worlds(
 }
 
 mod connection_lifecycle;
+mod force_game_mode;
 mod perf;
 mod player_limit;
+mod saved_permissions;
 
 #[test]
 #[expect(

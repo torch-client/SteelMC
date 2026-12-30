@@ -15,6 +15,7 @@ use steel_protocol::packets::game::{
 };
 use steel_protocol::utils::ConnectionProtocol;
 use steel_registry::dimension_type::DimensionTypeRef;
+use steel_registry::vanilla_game_rules::SPECTATORS_GENERATE_CHUNKS;
 use steel_registry::{
     blocks::{BlockRef, block_state_ext::BlockStateExt},
     fluid::FluidRef,
@@ -868,10 +869,14 @@ impl ChunkMap {
     /// player, and `collectSpawningChunks` still requires the chunk center to be
     /// within 128 blocks of that player.
     fn tick_spawning_chunks(&self, world: &Arc<World>) {
+        let spectators_generate_chunks = world.get_game_rule(&SPECTATORS_GENERATE_CHUNKS);
         let mut player_positions = Vec::new();
+        let mut spectator_positions = Vec::new();
         world.players.iter_players(|_, player| {
             if !player.is_spectator() {
                 player_positions.push(player.position());
+            } else if spectators_generate_chunks {
+                spectator_positions.push(player.position());
             }
             true
         });
@@ -893,6 +898,16 @@ impl ChunkMap {
                     {
                         spawning_chunks.push(pos);
                     }
+                }
+            }
+        }
+
+        // Spectators attract no mobs, but their chunks raise the global mob caps.
+        for &position in &spectator_positions {
+            let ChunkPos(center) = ChunkPos::from_entity_pos(position);
+            for x in center.x - SPAWN_DISTANCE_CHUNKS..=center.x + SPAWN_DISTANCE_CHUNKS {
+                for z in center.y - SPAWN_DISTANCE_CHUNKS..=center.y + SPAWN_DISTANCE_CHUNKS {
+                    natural_spawn_chunks.insert(ChunkPos::new(x, z));
                 }
             }
         }

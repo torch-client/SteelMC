@@ -4,8 +4,8 @@ use crate::permission::PermissionMetadataValue;
 
 use super::{
     Arc, FnServerJob, OP_GROUP, PermissionGroupManager, PermissionGroupManagerError,
-    PermissionGroupUpdateError, PermissionGroupsConfig, PermissionSet, PermissionSubjectState,
-    Player, PlayerPermissionUpdateError, Server, ServerJobContext, Uuid,
+    PermissionGroupUpdateError, PermissionGroupsConfig, PermissionSet, PermissionSubjectIndex,
+    PermissionSubjectState, Player, PlayerPermissionUpdateError, Server, ServerJobContext, Uuid,
 };
 
 const BYPASSES_PLAYER_LIMIT: Identifier =
@@ -80,6 +80,35 @@ impl Server {
         self.player_permission_states.read().get(uuid).cloned()
     }
 
+    /// Names the player who owns this singleplayer world. Later calls have no effect.
+    ///
+    /// The owner may change and lock the difficulty without the permission for it.
+    pub fn set_singleplayer_owner(&self, uuid: Uuid) {
+        let _ = self.singleplayer_owner.set(uuid);
+    }
+
+    /// Returns whether the player owns this singleplayer world.
+    #[must_use]
+    pub(crate) fn is_singleplayer_owner(&self, uuid: Uuid) -> bool {
+        self.singleplayer_owner.get() == Some(&uuid)
+    }
+
+    /// Ignores the saved permissions of every player but `uuid` until the server stops.
+    ///
+    /// They stay in the save unchanged. Edits to such a player last until the server stops.
+    pub async fn use_saved_permissions_only_for(self: &Arc<Self>, uuid: Uuid) {
+        let _guard = self.player_permission_updates.lock().await;
+        let mut used = PermissionSubjectIndex::new();
+        let mut unused = self.unused_permission_states.lock().clone();
+        for (subject, state) in self.player_permission_states.read().entries() {
+            let index = if subject == uuid { &mut used } else { &mut unused };
+            index.set(subject, state.clone());
+        }
+        *self.unused_permission_states.lock() = unused;
+        *self.player_permission_states.write() = used;
+        self.queue_online_permission_group_refresh();
+    }
+
     /// Returns whether the latest published subject state assigns the operator group.
     #[must_use]
     pub(crate) fn is_operator(&self, uuid: Uuid) -> bool {
@@ -130,8 +159,12 @@ impl Server {
         } else {
             states.set(uuid, updated.clone());
         }
+        let mut saved = states.clone();
+        for (subject, state) in self.unused_permission_states.lock().entries() {
+            saved.set(subject, state.clone());
+        }
         self.player_data_storage
-            .save_permission_subjects(&states)
+            .save_permission_subjects(&saved)
             .await?;
 
         *self.player_permission_states.write() = states;

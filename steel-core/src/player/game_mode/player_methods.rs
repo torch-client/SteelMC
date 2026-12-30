@@ -7,6 +7,7 @@ use super::{
     player_can_change_difficulty, shapes, vanilla_attributes,
 };
 use crate::behavior::blocks::PowderSnowBlock;
+use crate::world::World;
 use steel_protocol::packets::game::SPunch;
 use steel_utils::types::InteractionHand;
 
@@ -123,10 +124,27 @@ impl Player {
         self.send_packet(CChangeDifficulty { difficulty, locked });
     }
 
+    /// The singleplayer owner may change the difficulty even without commands, as in vanilla.
+    fn may_set_difficulty(&self, world: &World) -> bool {
+        player_can_change_difficulty(self, world)
+            || self.server().is_singleplayer_owner(self.gameprofile.id())
+    }
+
+    /// Handles a client request to lock or unlock the world difficulty.
+    pub fn handle_lock_difficulty(&self, locked: bool) {
+        let world = self.get_world();
+        if !self.may_set_difficulty(&world) {
+            return;
+        }
+        for world in self.server().worlds.worlds_in_domain(world.domain()) {
+            world.set_difficulty_locked(locked);
+        }
+    }
+
     /// Handles a client request to change the world difficulty.
     pub fn handle_change_difficulty(&self, difficulty: Difficulty) {
         let world = self.get_world();
-        if !player_can_change_difficulty(self, &world) {
+        if !self.may_set_difficulty(&world) {
             log::warn!(
                 "Player {} tried to change difficulty to {difficulty:?} without permission",
                 self.gameprofile.name()

@@ -4,14 +4,17 @@ pub mod mobs;
 pub mod objects;
 
 pub use mobs::ambient::BatEntity;
-pub use mobs::hostile::{BlazeEntity, EndermiteEntity};
+pub use mobs::hostile::{
+    BlazeEntity, CreeperEntity, EndermanEntity, EndermiteEntity, SkeletonEntity, SpiderEntity,
+    ZombieEntity,
+};
 pub use mobs::passive::*;
 pub use objects::display_ui::{ItemFrameEntity, LeashFenceKnotEntity};
 pub use objects::effects::AreaEffectCloudEntity;
 pub use objects::explosives::{EndCrystalEntity, PrimedTntEntity};
 pub use objects::items::{ExperienceOrbEntity, FallingBlockEntity, ItemEntity};
 pub use objects::projectiles::{
-    EnderPearlEntity, EyeOfEnderEntity, FireworkRocketEntity, FishingHookEntity,
+    ArrowEntity, EnderPearlEntity, EyeOfEnderEntity, FireworkRocketEntity, FishingHookEntity,
     LingeringPotionEntity, SmallFireballEntity, SnowballEntity, SplashPotionEntity,
     ThrownEggEntity, WindChargeEntity,
 };

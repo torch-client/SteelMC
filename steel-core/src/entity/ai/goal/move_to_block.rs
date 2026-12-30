@@ -110,6 +110,28 @@ impl MoveToBlockGoal {
         self.reached_target
     }
 
+    /// Runs the search with a short delay after a hit, for goals that act on the block they find.
+    pub(super) fn can_use_with_found_delay(
+        &mut self,
+        mob: &dyn PathfinderMob,
+        found_delay: i32,
+    ) -> bool {
+        if self.next_start_tick > 0 {
+            self.next_start_tick -= 1;
+            return false;
+        }
+
+        let found = mob
+            .level()
+            .is_some_and(|world| self.find_nearest_block(mob, world.as_ref()));
+        self.next_start_tick = if found {
+            reduced_tick_delay(found_delay)
+        } else {
+            Self::next_start_tick(mob)
+        };
+        found
+    }
+
     fn next_start_tick(_mob: &dyn PathfinderMob) -> i32 {
         reduced_tick_delay(INTERVAL_TICKS + rand::random_range(0..200))
     }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    behavior::{PlacementOrientation, PlacementSource, init_behaviors},
+    behavior::{BLOCK_BEHAVIORS, PlacementOrientation, PlacementSource, init_behaviors},
     block_entity::{entities::CHEST_SLOTS, init_block_entities},
     inventory::{click::Click, container::Container as _},
     test_support::{
@@ -525,4 +525,93 @@ fn breaking_one_half_preserves_the_other_inventory_and_detaches_it() {
             .get_item(0),
         &ItemStack::with_count(&vanilla_items::STONE, 7)
     );
+}
+
+fn behavior_of(block: BlockRef) -> &'static dyn BlockBehavior {
+    BLOCK_BEHAVIORS.get_behavior(block)
+}
+
+fn place(world: &Arc<World>, pos: BlockPos, block: BlockRef, facing: Direction) -> BlockStateId {
+    let mut item = ItemStack::new(&vanilla_items::CHEST);
+    let context =
+        BlockPlaceContext::directional(world, pos, facing.opposite(), &mut item, Direction::Up);
+    let placed = behavior_of(block)
+        .get_state_for_placement(&context)
+        .expect("placement");
+    assert!(world.set_block(pos, placed, UpdateFlags::UPDATE_NONE));
+    placed
+}
+
+#[test]
+fn trapped_and_copper_chests_face_the_player_and_own_an_entity() {
+    let fixture = fixture("chest_kinds");
+    let world = &fixture.world;
+    let pos = BlockPos::new(5, 64, 5);
+    for (block, entity_type) in [
+        (
+            &vanilla_blocks::TRAPPED_CHEST,
+            &vanilla_block_entity_types::TRAPPED_CHEST,
+        ),
+        (
+            &vanilla_blocks::COPPER_CHEST,
+            &vanilla_block_entity_types::CHEST,
+        ),
+        (
+            &vanilla_blocks::WAXED_OXIDIZED_COPPER_CHEST,
+            &vanilla_block_entity_types::CHEST,
+        ),
+    ] {
+        for facing in [Direction::East, Direction::South, Direction::West] {
+            let placed = place(world, pos, block, facing);
+            assert_eq!(placed.get_block(), block);
+            assert_eq!(placed.get_value(FACING), facing);
+            let entity = world.get_block_entity(pos).expect("chest entity");
+            assert_eq!(entity.get_type(), entity_type);
+            assert!(access(world, pos, false).is_some());
+        }
+    }
+}
+
+#[test]
+fn copper_halves_take_the_least_oxidized_block() {
+    let fixture = fixture("copper_chest_pair");
+    let world = &fixture.world;
+    let pos = BlockPos::new(5, 64, 5);
+    let facing = Direction::North;
+    let partner = pos.relative(facing.rotate_y_clockwise());
+    for (first, second, expected) in [
+        (
+            &vanilla_blocks::OXIDIZED_COPPER_CHEST,
+            &vanilla_blocks::EXPOSED_COPPER_CHEST,
+            &vanilla_blocks::EXPOSED_COPPER_CHEST,
+        ),
+        (
+            &vanilla_blocks::WAXED_COPPER_CHEST,
+            &vanilla_blocks::WEATHERED_COPPER_CHEST,
+            &vanilla_blocks::COPPER_CHEST,
+        ),
+        (
+            &vanilla_blocks::WAXED_COPPER_CHEST,
+            &vanilla_blocks::WAXED_EXPOSED_COPPER_CHEST,
+            &vanilla_blocks::WAXED_COPPER_CHEST,
+        ),
+    ] {
+        let air = vanilla_blocks::AIR.default_state();
+        world.set_block(pos, air, UpdateFlags::UPDATE_NONE);
+        world.set_block(partner, air, UpdateFlags::UPDATE_NONE);
+        let single = place(world, partner, first, facing);
+        let placed = place(world, pos, second, facing);
+        assert_eq!(placed.get_block(), expected);
+        assert_eq!(placed.get_value(TYPE), ChestType::Left);
+        let joined = behavior_of(first).update_shape(
+            single,
+            world,
+            partner,
+            facing.rotate_y_counter_clockwise(),
+            pos,
+            placed,
+        );
+        assert_eq!(joined.get_block(), expected);
+        assert_eq!(joined.get_value(TYPE), ChestType::Right);
+    }
 }

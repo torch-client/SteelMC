@@ -59,15 +59,16 @@ fn apply_default_game_mode(
         world.set_default_gamemode(game_mode);
     }
 
-    // TODO: Enforce the new game mode on online players when `force-gamemode=true` and return the
-    // count of updated players. This also needs to apply when saved players join, requiring a shared
-    // `force-gamemode` foundation.
+    // TODO: Expose `force-gamemode` in the server config.
+    let changed = context.source().server().enforce_default_game_mode();
 
     let message = translations::COMMANDS_DEFAULTGAMEMODE_SUCCESS
         .message([TextComponent::from(game_mode_translation(game_mode))])
         .component();
     context.source().send_success(&message, true);
-    Ok(0)
+    i32::try_from(changed).map_err(|_| {
+        CommandSyntaxError::dynamic("Changed player count exceeds the command result range")
+    })
 }
 
 #[cfg(test)]

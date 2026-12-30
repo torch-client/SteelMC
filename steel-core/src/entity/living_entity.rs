@@ -1422,9 +1422,9 @@ pub trait LivingEntity: Entity {
     /// Rolls and spawns this entity's death-loot drops from its loot table,
     /// seeded deterministically when a loot-table seed is set.
     fn drop_from_loot_table(&self, source: &DamageSource, killed_by_player: bool) {
-        let Some(world) = self.level() else {
+        if self.level().is_none() {
             return;
-        };
+        }
         let has_custom_death_loot_table =
             self.as_mob().is_some_and(Mob::has_custom_death_loot_table);
         let Some(loot_table) = self.death_loot_table() else {
@@ -1435,6 +1435,24 @@ pub trait LivingEntity: Entity {
         };
 
         let seed = self.death_loot_table_seed();
+        self.drop_loot_from_table(loot_table, seed, source, killed_by_player);
+        if has_custom_death_loot_table && let Some(mob) = self.as_mob() {
+            mob.clear_custom_death_loot_table();
+        }
+    }
+
+    /// Rolls `loot_table` with this entity as the victim and drops the result here.
+    /// Returns `true` when at least one item dropped.
+    fn drop_loot_from_table(
+        &self,
+        loot_table: LootTableRef,
+        seed: i64,
+        source: &DamageSource,
+        killed_by_player: bool,
+    ) -> bool {
+        let Some(world) = self.level() else {
+            return false;
+        };
         let drops = world.with_loot_random(Some(loot_table), seed, |rng| {
             death_loot_items_with_rng(
                 self,
@@ -1445,18 +1463,15 @@ pub trait LivingEntity: Entity {
                 rng,
             )
         });
-
-        if has_custom_death_loot_table && let Some(mob) = self.as_mob() {
-            mob.clear_custom_death_loot_table();
-        }
-
         let drops = drops.unwrap_or_else(|error| {
             log::error!("Failed to generate death loot {}: {error}", loot_table.key);
             Vec::new()
         });
+        let has_drops = !drops.is_empty();
         for item_stack in drops {
             self.spawn_at_location(item_stack, 0.0);
         }
+        has_drops
     }
 
     /// Hook for non-mob custom death loot.
@@ -2323,12 +2338,24 @@ pub trait LivingEntity: Entity {
         self.living_base()
             .tick_fall_flying_state(self.is_fall_flying());
         self.refresh_dirty_attributes();
+        self.tick_stuck_arrows();
         self.living_base().tick_post_impulse_grace_time();
         self.living_base().tick_last_hurt_by_player_memory();
         self.living_base()
             .tick_living_combat_memory(self.level().as_deref(), self.tick_count());
         if self.tick_count() % TICKS_PER_SECOND == 0 {
             self.recheck_combat_status();
+        }
+    }
+
+    /// Drops one stuck arrow at a time, sooner the more there are.
+    fn tick_stuck_arrows(&self) {
+        let Some(data) = self.living_synced_data() else {
+            return;
+        };
+        let arrow_count = data.arrow_count();
+        if arrow_count > 0 && self.living_base().tick_remove_arrow_time(arrow_count) {
+            data.set_arrow_count(arrow_count - 1);
         }
     }
 
@@ -3477,15 +3504,31 @@ pub trait LivingEntity: Entity {
     /// Returns `true` and commits the move on success, or
     /// `false` and leaves the entity untouched on failure.
     fn random_teleport(&self, world: &Arc<World>, x: f64, y: f64, z: f64, broadcast: bool) -> bool {
-        let Some(landing_y) = random_teleport_ground_y(world, x, y, z) else {
+        self.random_teleport_avoiding(world, DVec3::new(x, y, z), broadcast, &|_| false)
+    }
+
+    /// [`Self::random_teleport`] that also refuses to land on or in a block `is_avoided` accepts.
+    fn random_teleport_avoiding(
+        &self,
+        world: &Arc<World>,
+        target: DVec3,
+        broadcast: bool,
+        is_avoided: &dyn Fn(BlockStateId) -> bool,
+    ) -> bool {
+        let target = world.world_border_snapshot().clamp_vec3_to_bound(target);
+        let Some((landing_y, ground)) = random_teleport_ground(world, target) else {
             return false;
         };
+        if is_avoided(ground) {
+            return false;
+        }
 
+        let landing = DVec3::new(target.x, landing_y, target.z);
         let dimensions = self.base().dimensions();
         let aabb = WorldAabb::entity_box(
-            x,
-            landing_y,
-            z,
+            landing.x,
+            landing.y,
+            landing.z,
             f64::from(dimensions.half_width()),
             f64::from(dimensions.height),
         );
@@ -3493,11 +3536,12 @@ pub trait LivingEntity: Entity {
         if collision.has_entity_collision(&aabb)
             || collision.has_block_collision_with_context(&aabb, BlockCollisionContext::empty())
             || aabb_contains_any_liquid(world, aabb)
+            || aabb_contains_block(world, aabb, is_avoided)
         {
             return false;
         }
 
-        if self.teleport_to(DVec3::new(x, landing_y, z)).is_err() {
+        if self.teleport_to(landing).is_err() {
             return false;
         }
 
@@ -3512,19 +3556,26 @@ pub trait LivingEntity: Entity {
     }
 }
 
-/// Walks down from `y` until standing on a block that blocks motion,
-/// mirroring the descent loop in vanilla `Entity.randomTeleport`. Returns
-/// `None` if the world's floor is reached without finding solid ground.
-fn random_teleport_ground_y(world: &Arc<World>, x: f64, y: f64, z: f64) -> Option<f64> {
-    let mut pos = BlockPos::containing(x, y, z);
-    let mut current_y = y;
+/// Walks down from `target` to the first block entities can teleport onto,
+/// mirroring the descent loop in vanilla `Entity.randomTeleport`. Returns the
+/// landing height and that block, or `None` when the column is not loaded or
+/// the world's floor is reached first.
+fn random_teleport_ground(world: &Arc<World>, target: DVec3) -> Option<(f64, BlockStateId)> {
+    let mut pos = BlockPos::containing(target.x, target.y, target.z);
+    if !world.has_full_chunk(ChunkPos::from_block_pos(pos)) {
+        return None;
+    }
+    let mut landing_y = target.y;
     while pos.y() > world.get_min_y() {
-        let below = pos.below();
-        if world.get_block_state(below).blocks_motion() {
-            return Some(current_y);
+        pos = pos.below();
+        let state = world.get_block_state(pos);
+        if state
+            .get_block()
+            .has_tag(&BlockTag::ENTITIES_CAN_TELEPORT_TO)
+        {
+            return Some((landing_y, state));
         }
-        current_y -= 1.0;
-        pos = below;
+        landing_y -= 1.0;
     }
     None
 }

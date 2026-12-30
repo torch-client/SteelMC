@@ -592,6 +592,21 @@ impl World {
         })
     }
 
+    /// Returns the world spawn shared by the domain, which its primary world stores.
+    pub(crate) fn domain_respawn_data(&self) -> RespawnData {
+        let primary = self
+            .domain_entity_directory
+            .read()
+            .as_ref()
+            .and_then(|directory| directory.primary_world());
+        let world = primary.as_deref().unwrap_or(self);
+        world
+            .level_data
+            .read()
+            .data()
+            .respawn_data_or_local(&world.key)
+    }
+
     /// Vanilla keeps ticking removed players from their connection. Steel ticks
     /// players through the entity manager, which skips removed entities, so tick
     /// them here instead. This must run before the entity tick so the removal
@@ -844,6 +859,10 @@ impl LevelReader for World {
     fn sea_level(&self) -> i32 {
         self.sea_level
     }
+
+    fn live_world(&self) -> Option<&World> {
+        Some(self)
+    }
 }
 
 impl LevelReader for Arc<World> {
@@ -903,6 +922,10 @@ impl LevelReader for Arc<World> {
 
     fn sea_level(&self) -> i32 {
         self.as_ref().sea_level
+    }
+
+    fn live_world(&self) -> Option<&World> {
+        Some(self)
     }
 }
 

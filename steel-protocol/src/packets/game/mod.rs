@@ -89,6 +89,7 @@ mod s_container_click;
 mod s_container_close;
 mod s_container_slot_state_changed;
 mod s_interact;
+mod s_lock_difficulty;
 mod s_move_player;
 mod s_move_vehicle;
 mod s_paddle_boat;
@@ -105,6 +106,7 @@ mod s_seen_advancement;
 mod s_set_beacon;
 mod s_set_carried_item;
 mod s_set_creative_mode_slot;
+mod s_set_game_rule;
 mod s_sign_update;
 mod s_spectator_action;
 mod s_use_item;
@@ -228,6 +230,7 @@ pub use s_container_click::{ClickType, HashedPatchMap, HashedStack, SContainerCl
 pub use s_container_close::SContainerClose;
 pub use s_container_slot_state_changed::SContainerSlotStateChanged;
 pub use s_interact::SInteract;
+pub use s_lock_difficulty::SLockDifficulty;
 pub use s_move_player::{
     SMovePlayer, SMovePlayerPos, SMovePlayerPosRot, SMovePlayerRot, SMovePlayerStatusOnly,
 };
@@ -246,6 +249,7 @@ pub use s_seen_advancement::SSeenAdvancement;
 pub use s_set_beacon::SSetBeacon;
 pub use s_set_carried_item::SSetCarriedItem;
 pub use s_set_creative_mode_slot::SSetCreativeModeSlot;
+pub use s_set_game_rule::{GameRuleEntry, SSetGameRule};
 pub use s_sign_update::SSignUpdate;
 pub use s_spectator_action::SSpectatorAction;
 pub use s_use_item::SUseItem;

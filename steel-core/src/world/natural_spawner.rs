@@ -10,17 +10,21 @@ use rustc_hash::FxHashSet;
 use steel_registry::biome::{BiomeRef, SpawnCost, SpawnerData};
 use steel_registry::blocks::block_state_ext::BlockStateExt as _;
 use steel_registry::entity_type::{EntityTypeRef, MobCategory};
+use steel_registry::structure::StructureSpawnBoundingBox;
+use steel_registry::vanilla_biome_tags::BiomeTag;
 use steel_registry::vanilla_game_rules::{SPAWN_MOBS, SPAWN_MONSTERS};
-use steel_registry::{REGISTRY, RegistryExt as _};
+use steel_registry::{REGISTRY, RegistryExt as _, vanilla_blocks};
 use steel_utils::random::worldgen_random::WorldgenRandom;
 use steel_utils::{BlockPos, ChunkPos, Identifier, WorldAabb};
 use steel_worldgen::biomes::obfuscate_biome_seed;
+use steel_worldgen::structure::StructureStart;
 
 use crate::behavior::BLOCK_BEHAVIORS;
 use crate::chunk::heightmap::HeightmapType;
+use crate::chunk::status::ChunkStatus;
 use crate::entity::{
     ENTITIES, EntitySpawnReason, SharedEntity, SpawnGroupData, SpawnPlacements,
-    create_entity_instance,
+    create_entity_instance, finalize_mob_spawn,
 };
 use crate::physics::{WorldCollisionProvider, has_collision};
 use crate::world::World;
@@ -45,6 +49,8 @@ const CHUNK_SIZE: i32 = 16;
 const GENERATION_PLACEMENT_ATTEMPTS: i32 = 4;
 const GENERATION_SPREAD: i32 = 5;
 const FULL_TURN_DEGREES: f32 = 360.0;
+const REDUCED_WATER_AMBIENT_SKIP_CHANCE: f32 = 0.98;
+const FORTRESS: Identifier = Identifier::vanilla_static("fortress");
 
 /// Entity types with a spawn cost in some biome, so other mobs skip the biome lookup.
 static TYPES_WITH_SPAWN_COST: LazyLock<FxHashSet<Identifier>> = LazyLock::new(|| {
@@ -75,6 +81,8 @@ struct PointCharge {
 /// Mob counts and spawn costs shared by every spawn attempt of one tick.
 struct SpawnState {
     natural_spawn_chunks: i32,
+    /// The world spawn, if it lies in this dimension.
+    world_spawn: Option<BlockPos>,
     counts: [i32; MobCategory::COUNT],
     players: Vec<PlayerMobCounts>,
     charges: Vec<PointCharge>,
@@ -82,8 +90,10 @@ struct SpawnState {
 
 impl SpawnState {
     fn new(world: &World, players: &[DVec3], natural_spawn_chunks: i32) -> Self {
+        let respawn = world.domain_respawn_data();
         let mut state = Self {
             natural_spawn_chunks,
+            world_spawn: (*respawn.dimension() == world.key).then(|| respawn.pos()),
             counts: [0; MobCategory::COUNT],
             players: players
                 .iter()
@@ -277,7 +287,7 @@ fn spawn_group(
     random: &mut dyn Rng,
 ) {
     let mut pos = start;
-    let mut selected: Option<EntityTypeRef> = None;
+    let mut selected: Option<(&'static SpawnerData, EntityTypeRef)> = None;
     let mut group_data: Option<SpawnGroupData> = None;
     let mut tries = (random.random::<f32>() * INITIAL_GROUP_TRIES).ceil() as i32;
     let mut attempt = 0;
@@ -293,26 +303,40 @@ fn spawn_group(
         let Some(player_distance_sqr) = world.nearest_player_distance_sqr(position) else {
             continue;
         };
-        if !is_right_distance(world, chunk, pos, player_distance_sqr) {
+        if !is_right_distance(world, state.world_spawn, chunk, pos, player_distance_sqr) {
             continue;
         }
 
-        let entity_type = if let Some(entity_type) = selected {
-            entity_type
+        let (spawner, entity_type) = if let Some(selected) = selected {
+            selected
         } else {
-            let Some((entity_type, count)) = world
-                .biome_at(pos)
-                .and_then(|biome| random_spawner(biome, category, random))
+            if category == MobCategory::WaterAmbient
+                && world
+                    .biome_at(pos)
+                    .is_some_and(|biome| biome.has_tag(&BiomeTag::REDUCE_WATER_AMBIENT_SPAWNS))
+                && random.random::<f32>() < REDUCED_WATER_AMBIENT_SKIP_CHANCE
+            {
+                return;
+            }
+            let Some((spawner, entity_type)) =
+                random_spawner(mobs_at(world, category, pos), random)
             else {
                 return;
             };
-            selected = Some(entity_type);
-            tries = count;
-            entity_type
+            selected = Some((spawner, entity_type));
+            tries = random_group_size(spawner, random);
+            (spawner, entity_type)
         };
 
-        if !is_valid_spawn_position(world, entity_type, category, pos, player_distance_sqr, random)
-            || !state.is_within_energy_budget(world, entity_type, pos)
+        if !is_valid_spawn_position(
+            world,
+            spawner,
+            entity_type,
+            category,
+            pos,
+            player_distance_sqr,
+            random,
+        ) || !state.is_within_energy_budget(world, entity_type, pos)
         {
             continue;
         }
@@ -336,7 +360,13 @@ fn spawn_group(
         }
 
         let difficulty = world.get_current_difficulty_at(entity.block_position());
-        group_data = mob.finalize_spawn(world, difficulty, EntitySpawnReason::Natural, group_data);
+        group_data = finalize_mob_spawn(
+            &entity,
+            world,
+            difficulty,
+            EntitySpawnReason::Natural,
+            group_data,
+        );
         if let Err(error) = world.try_add_fresh_entity_with_passengers(Arc::clone(&entity)) {
             log::debug!("Failed to add natural spawn {}: {error}", entity_type.key);
             return;
@@ -352,6 +382,7 @@ fn spawn_group(
 
 fn is_right_distance(
     world: &World,
+    world_spawn: Option<BlockPos>,
     chunk: ChunkPos,
     pos: BlockPos,
     player_distance_sqr: f64,
@@ -360,16 +391,9 @@ fn is_right_distance(
         return false;
     }
 
-    let respawn = world
-        .level_data
-        .read()
-        .data()
-        .respawn_data_or_local(&world.key);
-    if *respawn.dimension() == world.key
-        && respawn
-            .pos()
-            .closer_to_center_than(pos.get_bottom_center(), MIN_WORLD_SPAWN_DISTANCE)
-    {
+    if world_spawn.is_some_and(|spawn| {
+        spawn.closer_to_center_than(pos.get_bottom_center(), MIN_WORLD_SPAWN_DISTANCE)
+    }) {
         return false;
     }
 
@@ -382,6 +406,7 @@ fn is_right_distance(
 
 fn is_valid_spawn_position(
     world: &Arc<World>,
+    spawner: &SpawnerData,
     entity_type: EntityTypeRef,
     category: MobCategory,
     pos: BlockPos,
@@ -395,11 +420,12 @@ fn is_valid_spawn_position(
         return false;
     }
 
-    // The group walks across biomes, so the type has to be listed where it ends up.
-    let is_listed = world.biome_at(pos).is_some_and(|biome| {
-        spawners(biome, category)
-            .iter()
-            .any(|spawner| spawner.entity_type == entity_type.key)
+    // The group walks across biomes and structures, so the entry has to be listed where it
+    // ends up. Vanilla compares the type and group size, not the weight.
+    let is_listed = mobs_at(world, category, pos).iter().any(|listed| {
+        listed.entity_type == spawner.entity_type
+            && listed.min_count == spawner.min_count
+            && listed.max_count == spawner.max_count
     });
 
     is_listed
@@ -445,11 +471,12 @@ pub(crate) fn spawn_for_chunk_generation(region: &WorldGenRegion<'_>, world: &Ar
     let mut random = StdRng::seed_from_u64(decoration_seed as u64);
 
     while random.random::<f32>() < biome.creature_spawn_probability {
-        let Some((entity_type, count)) =
-            random_spawner(biome, MobCategory::Creature, &mut random)
+        let Some((spawner, entity_type)) =
+            random_spawner(spawners(biome, MobCategory::Creature), &mut random)
         else {
             continue;
         };
+        let count = random_group_size(spawner, &mut random);
         spawn_generation_group(region, world, entity_type, count, &mut random);
     }
 }
@@ -502,7 +529,13 @@ fn try_generation_spawn(
     group_data: &mut Option<SpawnGroupData>,
     random: &mut dyn Rng,
 ) -> bool {
-    let pos = top_non_colliding_pos(region, world.dimension_type.has_ceiling, x, z);
+    let pos = top_non_colliding_pos(
+        region,
+        entity_type,
+        world.dimension_type.has_ceiling,
+        x,
+        z,
+    );
     if !world.is_block_within_world_border(pos)
         || !SpawnPlacements::is_spawn_position_ok(entity_type, region, pos)
     {
@@ -553,9 +586,13 @@ fn try_generation_spawn(
     region.add_fresh_entity(Arc::clone(&entity))
 }
 
-/// Finds the surface position of a column, or the topmost cave floor under a ceiling.
+/// Finds the surface position of a column.
+///
+/// Under a ceiling this is the topmost cave floor block itself, as in vanilla. That suits mobs
+/// placed in lava; ground mobs find no room there.
 fn top_non_colliding_pos(
     region: &WorldGenRegion<'_>,
+    entity_type: EntityTypeRef,
     has_ceiling: bool,
     x: i32,
     z: i32,
@@ -579,9 +616,8 @@ fn top_non_colliding_pos(
                 break;
             }
         }
-        pos = pos.above();
     }
-    pos
+    SpawnPlacements::adjust_spawn_position(entity_type, region, pos)
 }
 
 /// Returns whether no block collision or fluid touches `aabb`.
@@ -635,16 +671,96 @@ fn spawners(biome: BiomeRef, category: MobCategory) -> &'static [SpawnerData] {
         .map_or(&[], Vec::as_slice)
 }
 
-/// Picks a weighted mob type and its group size.
+/// Returns the mobs that can spawn at `pos`: those of a structure there, else the biome's.
+fn mobs_at(world: &World, category: MobCategory, pos: BlockPos) -> &'static [SpawnerData] {
+    structure_mobs_at(world, category, pos).unwrap_or_else(|| {
+        world
+            .biome_at(pos)
+            .map(|biome| spawners(biome, category))
+            .unwrap_or_default()
+    })
+}
+
+/// Returns the override of the structure at `pos`, which may be empty to prevent spawns.
+///
+/// A structure whose start chunk is not loaded is ignored.
+fn structure_mobs_at(
+    world: &World,
+    category: MobCategory,
+    pos: BlockPos,
+) -> Option<&'static [SpawnerData]> {
+    // Copied out, so that no two chunks are locked at once.
+    let candidates: Vec<_> = world.chunk_map.with_chunk_at_status(
+        ChunkPos::from_block_pos(pos),
+        ChunkStatus::StructureReferences,
+        |chunk| {
+            chunk
+                .structure_references()
+                .iter()
+                .filter_map(|(key, sources)| {
+                    let structure = REGISTRY.structures.by_key(key)?;
+                    let spawn_override = structure
+                        .spawn_overrides
+                        .iter()
+                        .find(|spawn_override| spawn_override.category == category.name())?;
+                    let sources: Vec<ChunkPos> = sources.iter().copied().collect();
+                    Some((structure, spawn_override, sources))
+                })
+                .collect()
+        },
+    )?;
+
+    candidates
+        .into_iter()
+        .find(|(structure, spawn_override, sources)| {
+            // Vanilla's fortress list for nether bricks equals the fortress's own override.
+            let bounding_box = if structure.key == FORTRESS
+                && category == MobCategory::Monster
+                && world.get_block_state(pos.below()).get_block() == &vanilla_blocks::NETHER_BRICKS
+            {
+                StructureSpawnBoundingBox::Full
+            } else {
+                spawn_override.bounding_box
+            };
+            sources.iter().any(|&source| {
+                world
+                    .chunk_map
+                    .with_chunk_at_status(source, ChunkStatus::StructureStarts, |chunk| {
+                        chunk
+                            .structure_starts()
+                            .get(&structure.key)
+                            .is_some_and(|start| start_contains(start, bounding_box, pos))
+                    })
+                    .unwrap_or(false)
+            })
+        })
+        .map(|(_, spawn_override, _)| spawn_override.spawns.as_slice())
+}
+
+fn start_contains(
+    start: &StructureStart,
+    bounding_box: StructureSpawnBoundingBox,
+    pos: BlockPos,
+) -> bool {
+    match bounding_box {
+        StructureSpawnBoundingBox::Full => start
+            .bounding_box
+            .is_some_and(|bounds| bounds.contains_blockpos(pos)),
+        StructureSpawnBoundingBox::Piece => start
+            .pieces
+            .iter()
+            .any(|piece| piece.bounding_box.contains_blockpos(pos)),
+    }
+}
+
+/// Picks a weighted mob type.
 ///
 /// Types without an entity implementation keep their weight and yield `None`, so the
 /// implemented ones do not become more common than in vanilla.
 fn random_spawner(
-    biome: BiomeRef,
-    category: MobCategory,
+    spawners: &'static [SpawnerData],
     random: &mut dyn Rng,
-) -> Option<(EntityTypeRef, i32)> {
-    let spawners = spawners(biome, category);
+) -> Option<(&'static SpawnerData, EntityTypeRef)> {
     let total_weight: i32 = spawners.iter().map(|spawner| spawner.weight).sum();
     if total_weight <= 0 {
         return None;
@@ -656,11 +772,13 @@ fn random_spawner(
         selection < 0
     })?;
     let entity_type = REGISTRY.entity_types.by_key(&spawner.entity_type)?;
-    if !ENTITIES.has_factory(entity_type) {
-        return None;
-    }
-    let count = random.random_range(spawner.min_count..=spawner.max_count);
-    Some((entity_type, count))
+    ENTITIES
+        .has_factory(entity_type)
+        .then_some((spawner, entity_type))
+}
+
+fn random_group_size(spawner: &SpawnerData, random: &mut dyn Rng) -> i32 {
+    random.random_range(spawner.min_count..=spawner.max_count)
 }
 
 fn random_offset(random: &mut dyn Rng, spread: i32) -> i32 {
@@ -675,4 +793,169 @@ fn spawn_box(entity_type: EntityTypeRef, position: DVec3) -> WorldAabb {
         f64::from(entity_type.dimensions.half_width()),
         f64::from(entity_type.dimensions.height),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use steel_registry::structure::{StructureRef, TerrainAdjustment};
+    use steel_registry::{init_vanilla_registry, vanilla_dimension_types, vanilla_entities};
+    use steel_utils::{BoundingBox, types::UpdateFlags};
+    use steel_worldgen::structure::{StructurePiece, StructureReferenceSet};
+
+    use super::*;
+    use crate::behavior::init_behaviors;
+    use crate::entity::entities::mobs::ambient::BatEntity;
+    use crate::entity::entities::mobs::hostile::BlazeEntity;
+    use crate::entity::{Mob as _, next_entity_id};
+    use crate::test_support::{
+        fresh_test_world, fresh_test_world_with_dimension_type, insert_ready_full_chunk,
+        test_domain,
+    };
+
+    const TEST_CHUNK: ChunkPos = ChunkPos::new(0, 0);
+    const IN_PIECE: BlockPos = BlockPos::new(2, 66, 8);
+    const BETWEEN_PIECES: BlockPos = BlockPos::new(8, 66, 8);
+
+    fn structure(path: &'static str) -> StructureRef {
+        REGISTRY
+            .structures
+            .by_key(&Identifier::vanilla_static(path))
+            .expect("vanilla structure should be registered")
+    }
+
+    /// Adds a start whose two pieces leave a gap around [`BETWEEN_PIECES`].
+    fn insert_structure(world: &Arc<World>, structure: StructureRef) {
+        let holder = insert_ready_full_chunk(world, TEST_CHUNK);
+        let chunk = holder
+            .try_chunk(ChunkStatus::Full)
+            .expect("test chunk should be full");
+        let pieces = [(0, 4), (11, 15)]
+            .into_iter()
+            .map(|(min_x, max_x)| {
+                StructurePiece::non_jigsaw(
+                    structure.key.clone(),
+                    BoundingBox::new(
+                        BlockPos::new(min_x, 64, 0).0,
+                        BlockPos::new(max_x, 70, 15).0,
+                    ),
+                    0,
+                    None,
+                )
+            })
+            .collect();
+        chunk.structure_starts_mut().insert(
+            structure.key.clone(),
+            StructureStart::new(
+                structure.key.clone(),
+                TEST_CHUNK,
+                pieces,
+                TerrainAdjustment::None,
+            ),
+        );
+        let mut references = StructureReferenceSet::default();
+        references.insert(TEST_CHUNK);
+        chunk
+            .structure_references_mut()
+            .insert(structure.key.clone(), references);
+    }
+
+    fn lists_blaze(spawners: &[SpawnerData]) -> bool {
+        spawners
+            .iter()
+            .any(|spawner| spawner.entity_type == vanilla_entities::BLAZE.key)
+    }
+
+    #[test]
+    fn fortress_spawns_blazes_in_pieces_and_on_nether_bricks() {
+        init_vanilla_registry();
+        init_behaviors();
+        let fixture = fresh_test_world_with_dimension_type(
+            "natural_spawner",
+            "fortress",
+            &vanilla_dimension_types::THE_NETHER,
+        );
+        let world = &fixture.world;
+        insert_structure(world, structure("fortress"));
+
+        assert!(lists_blaze(mobs_at(world, MobCategory::Monster, IN_PIECE)));
+        assert!(!lists_blaze(mobs_at(
+            world,
+            MobCategory::Monster,
+            BETWEEN_PIECES
+        )));
+
+        assert!(world.set_block(
+            BETWEEN_PIECES.below(),
+            vanilla_blocks::NETHER_BRICKS.default_state(),
+            UpdateFlags::UPDATE_ALL,
+        ));
+        assert!(lists_blaze(mobs_at(
+            world,
+            MobCategory::Monster,
+            BETWEEN_PIECES
+        )));
+    }
+
+    #[test]
+    fn empty_structure_override_prevents_spawns() {
+        init_vanilla_registry();
+        init_behaviors();
+        let fixture = fresh_test_world("natural_spawner_ancient_city");
+        let world = &fixture.world;
+        insert_structure(world, structure("ancient_city"));
+
+        let mobs = structure_mobs_at(world, MobCategory::Ambient, BETWEEN_PIECES);
+        assert!(mobs.is_some_and(<[SpawnerData]>::is_empty));
+        let outside = BlockPos::new(8, 200, 8);
+        assert!(structure_mobs_at(world, MobCategory::Ambient, outside).is_none());
+    }
+
+    #[test]
+    fn world_spawn_comes_from_the_domain_primary() {
+        init_vanilla_registry();
+        let domain = test_domain("natural_spawner_domain", &["primary", "derived"]);
+        let primary = domain
+            .default_world("natural_spawner_domain")
+            .expect("primary world");
+        let derived = domain
+            .get(&Identifier::new_static("natural_spawner_domain", "derived"))
+            .expect("derived world");
+
+        assert_eq!(*derived.domain_respawn_data().dimension(), primary.key);
+        assert!(SpawnState::new(derived, &[], 0).world_spawn.is_none());
+        assert!(SpawnState::new(primary, &[], 0).world_spawn.is_some());
+    }
+
+    #[test]
+    fn bright_light_refuses_blazes_but_not_bats() {
+        init_vanilla_registry();
+        init_behaviors();
+        let bright = fresh_test_world("natural_spawner_bright");
+        let dark = fresh_test_world_with_dimension_type(
+            "natural_spawner",
+            "dark",
+            &vanilla_dimension_types::THE_NETHER,
+        );
+        let position = DVec3::new(8.5, 65.0, 8.5);
+        let blaze = |world: &Arc<World>| {
+            BlazeEntity::new(
+                &vanilla_entities::BLAZE,
+                next_entity_id(),
+                position,
+                Arc::downgrade(world),
+            )
+            .check_spawn_rules(world, EntitySpawnReason::Natural)
+        };
+
+        assert!(!blaze(&bright.world));
+        assert!(blaze(&dark.world));
+
+        let bat = BatEntity::new(
+            &vanilla_entities::BAT,
+            next_entity_id(),
+            position,
+            Arc::downgrade(&bright.world),
+        );
+        assert!(bat.check_spawn_rules(&bright.world, EntitySpawnReason::Natural));
+    }
 }

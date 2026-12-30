@@ -13,7 +13,7 @@ mod experience;
 mod fill;
 mod fly;
 pub(crate) mod gamemode;
-mod gamerule;
+pub(crate) mod gamerule;
 mod give;
 mod invsee;
 mod kick;

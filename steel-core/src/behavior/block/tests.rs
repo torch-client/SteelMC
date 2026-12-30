@@ -47,6 +47,47 @@ fn default_spawn_rule_requires_full_up_support_and_low_light_emission() {
 }
 
 #[test]
+fn spawn_rule_follows_vanilla_block_exceptions() {
+    init_vanilla_registry();
+    init_behaviors();
+    let level = TestLevel::default();
+    let pos = BlockPos::new(3, 64, 5);
+    let accepts = |block: BlockRef, entity_type| {
+        BLOCK_BEHAVIORS.get_behavior(block).is_valid_spawn(
+            block.default_state(),
+            &level,
+            pos,
+            entity_type,
+        )
+    };
+
+    for block in [
+        &vanilla_blocks::GLASS,
+        &vanilla_blocks::TINTED_GLASS,
+        &vanilla_blocks::BARRIER,
+        &vanilla_blocks::BEDROCK,
+        &vanilla_blocks::IRON_TRAPDOOR,
+        &vanilla_blocks::COPPER_GRATE,
+        &vanilla_blocks::OAK_LEAVES,
+        &vanilla_blocks::ICE,
+    ] {
+        assert!(!accepts(block, &vanilla_entities::BLAZE), "{}", block.key);
+    }
+    for block in [
+        &vanilla_blocks::MUD,
+        &vanilla_blocks::JACK_O_LANTERN,
+        &vanilla_blocks::REDSTONE_LAMP,
+    ] {
+        assert!(accepts(block, &vanilla_entities::BLAZE), "{}", block.key);
+    }
+    assert!(accepts(&vanilla_blocks::ICE, &vanilla_entities::POLAR_BEAR));
+    assert!(accepts(
+        &vanilla_blocks::OAK_LEAVES,
+        &vanilla_entities::PARROT
+    ));
+}
+
+#[test]
 fn clone_item_stack_uses_registered_block_item_association() {
     init_vanilla_registry();
     init_behaviors();

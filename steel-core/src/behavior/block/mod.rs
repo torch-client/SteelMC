@@ -52,6 +52,50 @@ use steel_registry::vanilla_fluids;
 /// Exclusive block-emission limit for the default mob spawn predicate.
 pub(crate) const MAX_MOB_SPAWN_LIGHT_EMISSION: u8 = 14;
 
+/// Blocks no mob spawns on, besides those covered by a tag in [`block_spawn_rule`].
+static NEVER_SPAWN_ON: [BlockRef; 12] = [
+    &vanilla_blocks::BEDROCK,
+    &vanilla_blocks::MOVING_PISTON,
+    &vanilla_blocks::CHORUS_FLOWER,
+    &vanilla_blocks::SCAFFOLDING,
+    &vanilla_blocks::COPPER_GRATE,
+    &vanilla_blocks::EXPOSED_COPPER_GRATE,
+    &vanilla_blocks::WEATHERED_COPPER_GRATE,
+    &vanilla_blocks::OXIDIZED_COPPER_GRATE,
+    &vanilla_blocks::WAXED_COPPER_GRATE,
+    &vanilla_blocks::WAXED_EXPOSED_COPPER_GRATE,
+    &vanilla_blocks::WAXED_WEATHERED_COPPER_GRATE,
+    &vanilla_blocks::WAXED_OXIDIZED_COPPER_GRATE,
+];
+
+/// Blocks any mob spawns on. Soul sand has its own behavior for this.
+static ALWAYS_SPAWN_ON: [BlockRef; 4] = [
+    &vanilla_blocks::MUD,
+    &vanilla_blocks::CARVED_PUMPKIN,
+    &vanilla_blocks::JACK_O_LANTERN,
+    &vanilla_blocks::REDSTONE_LAMP,
+];
+
+/// Returns whether mobs spawn on a block that vanilla registers with its own `isValidSpawn`,
+/// or `None` for the other blocks.
+fn block_spawn_rule(block: BlockRef, entity_type: EntityTypeRef) -> Option<bool> {
+    if NEVER_SPAWN_ON.contains(&block)
+        || block.has_tag(&BlockTag::IMPERMEABLE)
+        || block.has_tag(&BlockTag::TRAPDOORS)
+    {
+        return Some(false);
+    }
+    if ALWAYS_SPAWN_ON.contains(&block) {
+        return Some(true);
+    }
+    if block == &vanilla_blocks::ICE || block == &vanilla_blocks::FROSTED_ICE {
+        return Some(entity_type == &vanilla_entities::POLAR_BEAR);
+    }
+    block.has_tag(&BlockTag::LEAVES).then(|| {
+        entity_type == &vanilla_entities::OCELOT || entity_type == &vanilla_entities::PARROT
+    })
+}
+
 pub(crate) fn default_can_be_replaced(
     state: BlockStateId,
     context: &BlockPlaceContext<'_>,
@@ -245,17 +289,19 @@ pub trait BlockBehavior: Send + Sync {
     }
 
     /// Whether this block accepts a mob spawning on or inside it.
-    /// Defaults to full UP support and emission below [`MAX_MOB_SPAWN_LIGHT_EMISSION`].
+    /// Defaults to `block_spawn_rule`, then to full UP support and emission below
+    /// [`MAX_MOB_SPAWN_LIGHT_EMISSION`].
     fn is_valid_spawn(
         &self,
         state: BlockStateId,
         world: &dyn LevelReader,
         pos: BlockPos,
-        _entity_type: EntityTypeRef,
+        entity_type: EntityTypeRef,
     ) -> bool {
-        // TODO: extract the correct rules from block spawn rule
-        world.is_face_sturdy_for(state, pos, Direction::Up, SupportType::Full)
-            && state.get_light_emission() < MAX_MOB_SPAWN_LIGHT_EMISSION
+        block_spawn_rule(state.get_block(), entity_type).unwrap_or_else(|| {
+            world.is_face_sturdy_for(state, pos, Direction::Up, SupportType::Full)
+                && state.get_light_emission() < MAX_MOB_SPAWN_LIGHT_EMISSION
+        })
     }
 
     /// Returns whether this block can be occupied by a forced respawn position

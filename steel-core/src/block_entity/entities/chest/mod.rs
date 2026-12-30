@@ -4,6 +4,7 @@ use glam::DVec3;
 use simdnbt::{borrow::BaseNbtCompound, owned::NbtCompound};
 use steel_protocol::packets::game::SoundSource;
 use steel_registry::{
+    block_entity_type::BlockEntityTypeRef,
     blocks::{
         block_state_ext::BlockStateExt as _,
         properties::{BlockStateProperties, ChestType},
@@ -36,7 +37,7 @@ pub const CHEST_SLOTS: usize = 27;
 
 const EVENT_SET_OPEN_COUNT: i32 = 1;
 
-/// Normal chest inventory, loot, name/lock, and open-count state.
+/// Inventory, loot, name/lock, and open-count state of a normal, copper or trapped chest.
 pub struct ChestBlockEntity {
     storage: RandomizableContainerStorage,
     properties: ContainerProperties,
@@ -52,9 +53,24 @@ impl ChestBlockEntity {
     /// Creates one independently persisted chest half.
     #[must_use]
     pub fn new(level: Weak<World>, pos: BlockPos, state: BlockStateId) -> Self {
+        Self::with_type(&vanilla_block_entity_types::CHEST, level, pos, state)
+    }
+
+    /// Creates one trapped chest half, which also powers its neighbors while open.
+    #[must_use]
+    pub fn trapped(level: Weak<World>, pos: BlockPos, state: BlockStateId) -> Self {
+        Self::with_type(&vanilla_block_entity_types::TRAPPED_CHEST, level, pos, state)
+    }
+
+    fn with_type(
+        block_entity_type: BlockEntityTypeRef,
+        level: Weak<World>,
+        pos: BlockPos,
+        state: BlockStateId,
+    ) -> Self {
         Self {
             storage: RandomizableContainerStorage::new(
-                &vanilla_block_entity_types::CHEST,
+                block_entity_type,
                 CHEST_SLOTS,
                 level,
                 pos,
@@ -63,6 +79,11 @@ impl ChestBlockEntity {
             properties: ContainerProperties::default(),
             openers: ContainerOpenersCounter::default(),
         }
+    }
+
+    /// Players viewing this half.
+    pub(crate) fn open_count(&self) -> i32 {
+        self.openers.count()
     }
 
     /// Checks the lock and the spectator restriction on unopened loot.
@@ -121,6 +142,12 @@ impl ChestBlockEntity {
             );
         }
         world.block_event(pos, state.get_block(), EVENT_SET_OPEN_COUNT, change.current);
+        if change.previous != change.current
+            && self.get_type() == &vanilla_block_entity_types::TRAPPED_CHEST
+        {
+            world.update_neighbors_at(pos, state.get_block());
+            world.update_neighbors_at(pos.below(), state.get_block());
+        }
     }
 
     fn play_sound(&self, world: &World, state: BlockStateId, opening: bool) {

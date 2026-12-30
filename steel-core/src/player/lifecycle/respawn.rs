@@ -12,7 +12,7 @@ use crate::{
         chunk_request::{ChunkRequest, ChunkTicketKind},
         status::ChunkStatus,
     },
-    permission::{PermissionExpr, PermissionKey},
+    command::player_can_change_game_rules,
     player::Player,
 };
 use steel_math::trig;
@@ -708,14 +708,7 @@ impl Player {
 
     /// Sends the current game rule values to a player with gamerule permission.
     fn send_game_rule_values(self: &Arc<Self>) {
-        let permission = match PermissionKey::parse("minecraft.command.gamerule") {
-            Ok(key) => PermissionExpr::key(key),
-            Err(error) => {
-                log::error!("invalid built-in gamerule permission key: {error}");
-                return;
-            }
-        };
-        if !self.has_permission(&permission) {
+        if !player_can_change_game_rules(self) {
             log::warn!(
                 "Player {} tried to request game rule values without permission",
                 self.gameprofile.name()

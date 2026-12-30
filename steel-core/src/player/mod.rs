@@ -77,8 +77,8 @@ use steel_registry::sound_event::SoundEventRef;
 use steel_registry::vanilla_block_tags::BlockTag;
 use steel_registry::vanilla_entity_data::PlayerEntityData;
 use steel_registry::vanilla_game_rules::{
-    DROWNING_DAMAGE, FALL_DAMAGE, FIRE_DAMAGE, FREEZE_DAMAGE, IMMEDIATE_RESPAWN, KEEP_INVENTORY,
-    PVP, SHOW_DEATH_MESSAGES,
+    DROWNING_DAMAGE, FALL_DAMAGE, FIRE_DAMAGE, FORGIVE_DEAD_PLAYERS, FREEZE_DAMAGE,
+    IMMEDIATE_RESPAWN, KEEP_INVENTORY, PVP, SHOW_DEATH_MESSAGES,
 };
 use steel_registry::{
     level_events, sound_events, vanilla_attributes, vanilla_custom_stats, vanilla_damage_type_tags,
@@ -108,7 +108,7 @@ use crate::enchantment_helper;
 use crate::entity::LivingEntityRef;
 use crate::entity::blocks_attacks;
 use crate::entity::damage::DamageSource;
-use crate::entity::entities::ExperienceOrbEntity;
+use crate::entity::entities::{EndermanEntity, ExperienceOrbEntity};
 use crate::entity::{
     ActiveItemUseState, DEATH_DURATION, Entity, EntityAnchor, EntityBase, EntityEventSource,
     EntityMoveError, EntityMovementEmission, EntitySyncedData, LivingEntity, LivingEntityBase,
@@ -149,7 +149,8 @@ use steel_registry::item_stack::ItemStack;
 use steel_registry::items::ItemRef;
 use steel_registry::stat::vanilla_stat_types;
 use steel_utils::{
-    BlockPos, BlockStateId, ChunkPos, DowncastType, DowncastTypeKey, Identifier, UuidExt as _,
+    BlockPos, BlockStateId, ChunkPos, Downcast as _, DowncastType, DowncastTypeKey, Identifier,
+    UuidExt as _, WorldAabb,
 };
 
 use crate::inventory::container::Container;
@@ -158,6 +159,9 @@ const HAT_MODEL_PART_MASK: i8 = 0b0100_0000;
 
 const DROP_SPAM_THROTTLER_INCREMENT_STEP: i32 = 20;
 const DROP_SPAM_THROTTLER_THRESHOLD: i32 = 1480;
+/// How far around a dead player neutral mobs forgive them.
+const FORGIVENESS_RANGE: f64 = 32.0;
+const FORGIVENESS_RANGE_Y: f64 = 10.0;
 
 use crate::chunk::player_chunk_view::PlayerChunkView;
 use crate::entity::entities::objects::projectiles::FishingHookEntity;
@@ -898,6 +902,22 @@ impl Player {
         });
     }
 
+    /// Makes endermen that were after this player forget about them.
+    fn calm_nearby_endermen(&self, world: &World) {
+        let pos = self.block_position();
+        let (x, y, z) = (f64::from(pos.x()), f64::from(pos.y()), f64::from(pos.z()));
+        let search_box = WorldAabb::new(x, y, z, x + 1.0, y + 1.0, z + 1.0).inflate_xyz(
+            FORGIVENESS_RANGE,
+            FORGIVENESS_RANGE_Y,
+            FORGIVENESS_RANGE,
+        );
+        for entity in world.get_entities_in_aabb(&search_box) {
+            if let Some(enderman) = entity.downcast_ref::<EndermanEntity>() {
+                enderman.forgive_dead_player(self.uuid());
+            }
+        }
+    }
+
     /// Vanilla: `ServerPlayer.die()` (does NOT call `super.die()`).
     fn die(&self, source: &DamageSource) {
         if self.is_removed() {
@@ -947,6 +967,10 @@ impl Player {
                 content: death_message,
                 overlay: false,
             });
+        }
+
+        if world.get_game_rule(&FORGIVE_DEAD_PLAYERS) {
+            self.calm_nearby_endermen(&world);
         }
 
         if !world.get_game_rule(&KEEP_INVENTORY) && self.game_mode() != GameType::Spectator {

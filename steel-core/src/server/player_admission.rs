@@ -276,6 +276,7 @@ impl Server {
 
         self.apply_cached_or_default_permission_state(&player);
         Self::apply_domain_player_state(&player, &state);
+        self.apply_forced_game_mode(&player, &state.world);
         self.send_login_packet(&player, &state.world);
         let (recipes, recipe_book) = crate::inventory::recipe_book::recipe_packets();
         player.send_packet(recipes);
@@ -283,6 +284,7 @@ impl Server {
 
         player.reset(Arc::clone(&state.world), ResetReason::InitialJoin);
         Self::apply_domain_player_state(&player, &state);
+        self.apply_forced_game_mode(&player, &state.world);
         let residence_token = player.domain_residence_token();
         let restores = self.prepare_domain_restores(&player, &state, true);
         if !Self::install_domain_restores(&player, residence_token, &restores) {

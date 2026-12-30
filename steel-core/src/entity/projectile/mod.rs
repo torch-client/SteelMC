@@ -232,6 +232,12 @@ pub trait Projectile: Entity + ProjectileEventSource {
 
     /// Applies bubble-column surface acceleration without clamping velocity.
     fn on_above_bubble_column_projectile(&self, drag_down: bool, pos: BlockPos) {
+        self.base_on_above_bubble_column(drag_down, pos);
+    }
+
+    /// Base above-bubble-column behavior, for overrides of
+    /// [`Projectile::on_above_bubble_column_projectile`].
+    fn base_on_above_bubble_column(&self, drag_down: bool, pos: BlockPos) {
         let acceleration = if drag_down {
             -BUBBLE_COLUMN_DOWN_ACCELERATION
         } else {
@@ -246,6 +252,12 @@ pub trait Projectile: Entity + ProjectileEventSource {
 
     /// Applies inside-bubble-column acceleration without clamping velocity.
     fn on_inside_bubble_column_projectile(&self, drag_down: bool) {
+        self.base_on_inside_bubble_column(drag_down);
+    }
+
+    /// Base inside-bubble-column behavior, for overrides of
+    /// [`Projectile::on_inside_bubble_column_projectile`].
+    fn base_on_inside_bubble_column(&self, drag_down: bool) {
         let acceleration = if drag_down {
             -BUBBLE_COLUMN_DOWN_ACCELERATION
         } else {
@@ -280,6 +292,11 @@ pub trait Projectile: Entity + ProjectileEventSource {
             .owner
             .as_ref()
             .map(EntityReference::uuid)
+    }
+
+    /// Returns the persistent owner reference, if any.
+    fn owner_reference(&self) -> Option<EntityReference> {
+        self.projectile_base().state.lock().owner.clone()
     }
 
     /// Resolves the cached owner, then looks up its UUID in the current domain.
@@ -906,7 +923,7 @@ fn get_entity_hit_result(
 ///
 /// Returns `from` when the segment starts inside the box and `None` when it never
 /// intersects. Mirrors vanilla `AABB.clip` using the slab method.
-fn clip_segment(aabb: WorldAabb, from: DVec3, to: DVec3) -> Option<DVec3> {
+pub(crate) fn clip_segment(aabb: WorldAabb, from: DVec3, to: DVec3) -> Option<DVec3> {
     const EPSILON: f64 = 1.0e-7;
 
     let direction = to - from;
@@ -952,7 +969,7 @@ const fn axis_component(vec: DVec3, axis: Axis) -> f64 {
 }
 
 /// Vanilla `Mth.lerp(0.2, rotO, rot)` after wrapping the old angle into range.
-fn lerp_rotation(mut rot_old: f32, rot: f32) -> f32 {
+pub(crate) fn lerp_rotation(mut rot_old: f32, rot: f32) -> f32 {
     while rot - rot_old < -DEGREE_180 {
         rot_old -= DEGREE_360;
     }

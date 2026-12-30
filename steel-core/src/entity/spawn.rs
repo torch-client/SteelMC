@@ -8,6 +8,7 @@ use steel_registry::data_components::vanilla_components::{CUSTOM_DATA, CUSTOM_NA
 use steel_registry::entity_data::EntityPose;
 use steel_registry::entity_type::EntityTypeRef;
 use steel_registry::item_stack::ItemStack;
+use steel_registry::mob_effect::MobEffectRef;
 use steel_registry::{REGISTRY, RegistryExt};
 use steel_utils::nbt::NbtValueInput as _;
 use steel_utils::nbt::{NbtNumeric, merge_nbt_compounds, nbt_collection_values};
@@ -19,7 +20,7 @@ use super::{AddEntityError, ENTITIES, SharedEntity};
 use crate::entity::entity::{read_nbt_dvec3, read_nbt_rotation, sanitize_nbt_motion};
 use crate::entity::{EntityBaseSaveData, EntityFireFreezeState, EntityLoadRequest};
 use crate::physics::{CollisionWorld, WorldCollisionProvider, collide};
-use crate::world::World;
+use crate::world::{DifficultyInstance, World};
 
 /// Reason an entity is being spawned, affecting spawn-time initialization
 /// such as equipment and group data.
@@ -135,12 +136,17 @@ pub(crate) fn create_entity_instance(
         .ok_or(EntitySpawnError::MissingFactory)
 }
 
-/// Inserts a fully initialized entity into the live world entity manager.
+/// Inserts a fully initialized entity, and any passengers it spawned with, into the live world
+/// entity manager.
 pub(crate) fn add_spawned_entity(
     world: &Arc<World>,
     entity: SharedEntity,
 ) -> Result<(), AddEntityError> {
-    world.try_add_entity(entity)
+    if entity.is_vehicle() {
+        world.try_add_fresh_entity_with_passengers(entity)
+    } else {
+        world.try_add_entity(entity)
+    }
 }
 
 /// Keeps freshly loaded passengers alive until the world takes ownership.
@@ -413,7 +419,7 @@ pub(crate) fn spawn_entity(
         mob.set_y_head_rot(rotation.0);
         mob.set_y_body_rot(rotation.0);
         let difficulty = world.get_current_difficulty_at(entity.block_position());
-        let _ = mob.finalize_spawn(world, difficulty, request.reason, None);
+        finalize_mob_spawn(&entity, world, difficulty, request.reason, None);
     }
 
     if let Some(item_stack) = request.item_stack {
@@ -455,9 +461,33 @@ fn entity_y_offset(
     )
 }
 
+/// Runs a new mob's spawn setup, then mounts it. Every natural or commanded spawn goes through
+/// here; the caller still has to add the entity to the world.
+pub(crate) fn finalize_mob_spawn(
+    entity: &SharedEntity,
+    world: &Arc<World>,
+    difficulty: DifficultyInstance,
+    spawn_reason: EntitySpawnReason,
+    group_data: Option<SpawnGroupData>,
+) -> Option<SpawnGroupData> {
+    let mob = entity.as_mob()?;
+    let group_data = mob.finalize_spawn(world, difficulty, spawn_reason, group_data);
+    mob.set_up_spawn_riding(entity, world, difficulty, group_data);
+    group_data
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SpawnGroupData {
     AgeableMob(AgeableMobGroupData),
+    Zombie(ZombieGroupData),
+    /// Effect shared by every spider of the group.
+    Spider(Option<MobEffectRef>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZombieGroupData {
+    pub is_baby: bool,
+    pub can_spawn_jockey: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -576,7 +606,7 @@ mod tests {
                 .is_none()
         );
 
-        let unimplemented = entity_nbt("minecraft:zombie");
+        let unimplemented = entity_nbt("minecraft:villager");
         assert!(
             load_entity_recursive_owned(world, &unimplemented, EntitySpawnReason::Spawner, |_| {},)
                 .is_none()
@@ -595,7 +625,7 @@ mod tests {
             "Passengers",
             NbtList::Compound(vec![
                 entity_nbt("minecraft:not_an_entity"),
-                entity_nbt("minecraft:zombie"),
+                entity_nbt("minecraft:villager"),
                 entity_nbt("minecraft:chicken"),
                 entity_nbt("minecraft:pig"),
             ]),

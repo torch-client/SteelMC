@@ -9,13 +9,14 @@ use std::{
     future::{Future, pending},
     io::Cursor,
     net::SocketAddr,
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
 
 use crossbeam::atomic::AtomicCell;
 use steel_core::player::{
-    ClientInformation, PlayerConnection,
+    ClientInformation, GameProfile, PlayerConnection,
     connection::{
         JavaNetworkReader, JavaNetworkWriter, JavaTransportRead, JavaTransportWrite, OutboundPacket,
     },
@@ -156,6 +157,36 @@ impl ServerConnectionSession {
     }
 }
 
+/// Asks a session server whether a client joined with the given username and server hash.
+///
+/// `None` means the client could not be verified, for any reason. The future is dropped when
+/// the login deadline passes or the connection closes.
+pub type SessionCheck = Arc<
+    dyn Fn(String, String) -> Pin<Box<dyn Future<Output = Option<GameProfile>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// How a connection logs in.
+#[derive(Clone, Default)]
+pub enum LoginPolicy {
+    /// Follows `encryption` and `online_mode` from the server config.
+    #[default]
+    ServerConfig,
+    /// The host's own in-process connection: no encryption and an offline profile.
+    Memory,
+    /// A guest of a singleplayer world opened to the network.
+    ///
+    /// The connection is encrypted if the crate is built with `encryption`. As in vanilla, a
+    /// client that cannot be verified is let in with an offline profile.
+    Lan {
+        /// Name of the world's host, which no guest may use.
+        host_name: String,
+        /// Session check; without one every guest gets an offline profile.
+        session_check: Option<SessionCheck>,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct ConnectionAction {
     reader_encryption: Option<[u8; 16]>,
@@ -230,6 +261,7 @@ pub struct JavaTcpClient {
 
     pub(crate) pre_play_state: SyncMutex<PrePlayState>,
     pub(crate) login_deadline: AtomicCell<Option<LoginDeadline>>,
+    pub(crate) login_policy: LoginPolicy,
     task_tracker: TaskTracker,
 }
 
@@ -301,10 +333,18 @@ impl JavaTcpClient {
             connection_updated: Arc::new(Notify::new()),
             pre_play_state: SyncMutex::new(PrePlayState::new()),
             login_deadline: AtomicCell::new(None),
+            login_policy: LoginPolicy::default(),
             task_tracker,
         };
 
         (client, recv, TCPNetworkDecoder::new(BufReader::new(read)))
+    }
+
+    /// Sets how this connection logs in. The default is [`LoginPolicy::ServerConfig`].
+    #[must_use]
+    pub fn with_login_policy(mut self, login_policy: LoginPolicy) -> Self {
+        self.login_policy = login_policy;
+        self
     }
 
     /// Closes the connection.

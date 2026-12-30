@@ -1,3 +1,4 @@
+use steel_protocol::packets::game::GameRuleEntry;
 use steel_registry::{
     REGISTRY,
     game_rules::{ErasedGameRuleRef, GameRuleType, GameRuleValue},
@@ -10,6 +11,9 @@ use super::super::{
     execution::{CommandSource, SteelCommandContext, SteelCommandRuntime, argument, literal},
     registration::CommandRegistration,
 };
+use crate::permission::{PermissionExpr, PermissionKey};
+use crate::player::Player;
+use crate::server::Server;
 
 pub(super) fn registration() -> CommandRegistration<CommandSource> {
     CommandRegistration::new(Identifier::vanilla_static("gamerule"), |_| command())
@@ -108,6 +112,65 @@ fn set_rule(
         .component();
     context.source().send_success(&message, true);
     Ok(result)
+}
+
+/// Returns whether a player may see and change game rules from the in-world screen.
+pub(crate) fn player_can_change_game_rules(player: &Player) -> bool {
+    match PermissionKey::parse("minecraft.command.gamerule") {
+        Ok(key) => player.has_permission(&PermissionExpr::key(key)),
+        Err(error) => {
+            log::error!("invalid built-in gamerule permission key: {error}");
+            false
+        }
+    }
+}
+
+/// Handles a client request to change game rules. Unknown rules and invalid values are skipped.
+pub(crate) fn handle_set_game_rules(player: &Player, server: &Server, entries: &[GameRuleEntry]) {
+    if !player_can_change_game_rules(player) {
+        log::warn!(
+            "Player {} tried to set game rule values without permission",
+            player.gameprofile.name()
+        );
+        return;
+    }
+
+    let worlds = server.worlds.worlds_in_domain(player.get_world().domain());
+    for entry in entries {
+        let Some(rule) = REGISTRY.game_rules.by_key(&entry.key) else {
+            log::warn!("Received request to set unknown game rule: {}", entry.key);
+            continue;
+        };
+        let Some(value) = parse_value(rule, &entry.value) else {
+            continue;
+        };
+        let mut updated = false;
+        for world in &worlds {
+            updated |= world.set_erased_game_rule(rule, value.clone());
+        }
+        if !updated {
+            continue;
+        }
+
+        let message = translations::COMMANDS_GAMERULE_SET
+            .message([
+                TextComponent::from(rule_display_name(rule)),
+                TextComponent::from(value.to_string()),
+            ])
+            .component();
+        for operator in server.get_players() {
+            if player_can_change_game_rules(&operator) {
+                operator.send_message(&message);
+            }
+        }
+    }
+}
+
+fn parse_value(rule: ErasedGameRuleRef, text: &str) -> Option<GameRuleValue> {
+    match rule.value_type() {
+        GameRuleType::Bool => text.parse::<bool>().ok().map(GameRuleValue::new),
+        GameRuleType::Int => text.parse::<i32>().ok().map(GameRuleValue::new),
+    }
 }
 
 fn rule_display_name(rule: ErasedGameRuleRef) -> String {

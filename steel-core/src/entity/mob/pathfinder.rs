@@ -170,6 +170,12 @@ pub trait PathfinderMob: Mob {
             .is_some_and(|world| world.get_block_state(pos.below()).is_solid_render())
     }
 
+    /// Called with the target of every new path. Returns `true` if this mob still heads for the
+    /// target when no path leads there.
+    fn keep_path_target(&self, _target: BlockPos) -> bool {
+        false
+    }
+
     fn create_path_to(&self, target: BlockPos, reach_range: i32) -> Option<Path> {
         if let Some(vehicle) = self.controlled_pathfinder_vehicle()
             && let Some(pathfinder) = vehicle.as_pathfinder_mob()
@@ -177,6 +183,7 @@ pub trait PathfinderMob: Mob {
             return pathfinder.create_path_to(target, reach_range);
         }
 
+        self.keep_path_target(target);
         let world = self.level()?;
         if !world.has_full_chunk(ChunkPos::from_block_pos(target)) {
             return None;
@@ -214,6 +221,7 @@ pub trait PathfinderMob: Mob {
         }
 
         let target_pos = BlockPos::containing(target.x, target.y, target.z);
+        let heads_on_without_path = self.keep_path_target(target_pos);
         let Some(world) = self.level() else {
             self.mob_base().navigation().lock().stop();
             return false;
@@ -240,6 +248,13 @@ pub trait PathfinderMob: Mob {
         }
 
         let path = self.create_path_to_targets(&world, &targets, reach_range);
+        if path.is_none() && heads_on_without_path {
+            self.mob_base()
+                .navigation()
+                .lock()
+                .set_speed_modifier(speed_modifier);
+            return true;
+        }
         self.move_to_path(path, speed_modifier)
     }
 

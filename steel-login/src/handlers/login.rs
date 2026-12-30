@@ -1,8 +1,8 @@
 //! Login state packet handlers.
 
-#[cfg(feature = "mojang-auth")]
+#[cfg(feature = "encryption")]
 use sha1::Sha1;
-#[cfg(feature = "mojang-auth")]
+#[cfg(feature = "encryption")]
 use sha2::Digest;
 use steel_core::{player::GameProfile, server::DuplicatePlayerWaitError};
 #[cfg(feature = "encryption")]
@@ -17,12 +17,15 @@ use steel_utils::translations;
 use text_components::TextComponent;
 
 #[cfg(feature = "mojang-auth")]
-use crate::{AuthError, mojang_authenticate, signed_bytes_be_to_hex};
+use crate::{AuthError, mojang_authenticate};
 #[cfg(feature = "encryption")]
-use crate::tcp_client::ConnectionUpdate;
+use crate::{
+    signed_bytes_be_to_hex,
+    tcp_client::{ConnectionUpdate, SessionCheck},
+};
 use crate::{
     is_valid_player_name, offline_uuid,
-    tcp_client::{ConnectionAction, JavaTcpClient},
+    tcp_client::{ConnectionAction, JavaTcpClient, LoginPolicy},
 };
 
 impl JavaTcpClient {
@@ -82,8 +85,37 @@ impl JavaTcpClient {
         }
     }
 
+    /// Returns whether the login policy asks for an encrypted connection.
+    fn encrypts_login(&self) -> bool {
+        match &self.login_policy {
+            LoginPolicy::ServerConfig => self.server.config.encryption,
+            LoginPolicy::Memory => false,
+            LoginPolicy::Lan { .. } => cfg!(feature = "encryption"),
+        }
+    }
+
+    /// Returns whether the client has to register the login with its session server.
+    #[cfg(feature = "encryption")]
+    fn authenticates_login(&self) -> bool {
+        match &self.login_policy {
+            LoginPolicy::ServerConfig => self.server.config.online_mode,
+            LoginPolicy::Memory => false,
+            LoginPolicy::Lan { session_check, .. } => session_check.is_some(),
+        }
+    }
+
     /// Handles the hello packet during the login state.
     pub(crate) async fn handle_hello(&self, packet: SHello) -> ConnectionAction {
+        if let LoginPolicy::Lan { host_name, .. } = &self.login_policy
+            && packet.name.eq_ignore_ascii_case(host_name)
+        {
+            self.kick(TextComponent::translated(
+                translations::MULTIPLAYER_DISCONNECT_NAME_TAKEN.msg(),
+            ))
+            .await;
+            return ConnectionAction::none();
+        }
+
         // The hello UUID is client supplied; only authentication or offline derivation is trusted.
         let requested_username = packet.name;
         if !is_valid_player_name(&requested_username) {
@@ -91,7 +123,7 @@ impl JavaTcpClient {
             return ConnectionAction::none();
         }
 
-        if self.server.config.encryption {
+        if self.encrypts_login() {
             let sequence_result = self.pre_play_state.lock().wait_for_key(requested_username);
             if let Err(error) = sequence_result {
                 return self.reject_unexpected_packet(error).await;
@@ -106,7 +138,7 @@ impl JavaTcpClient {
                     String::new(),
                     &self.server.key_store.public_key_der,
                     challenge,
-                    self.server.config.online_mode,
+                    self.authenticates_login(),
                 ))
                 .await;
             }
@@ -159,13 +191,22 @@ impl JavaTcpClient {
             () = self.cancel_token.cancelled() => return ConnectionAction::none(),
         }
 
-        let profile = if self.server.config.online_mode {
+        let verified_profile = if let LoginPolicy::Lan { session_check, .. } = &self.login_policy {
+            self.check_lan_session(session_check.as_ref(), &requested_username, secret_key)
+                .await
+        } else if self.server.config.online_mode {
             let Some(profile) = self
                 .authenticate_online(&requested_username, secret_key)
                 .await
             else {
                 return ConnectionAction::none();
             };
+            Some(profile)
+        } else {
+            None
+        };
+
+        let profile = if let Some(profile) = verified_profile {
             profile
         } else {
             let Ok(profile) = GameProfile::new(
@@ -213,6 +254,34 @@ impl JavaTcpClient {
         ConnectionAction::none()
     }
 
+    /// Returns the hash that identifies this login to the session server.
+    #[cfg(feature = "encryption")]
+    fn server_hash(public_key_der: &[u8], secret_key: [u8; 16]) -> String {
+        signed_bytes_be_to_hex(
+            &Sha1::new()
+                .chain_update(secret_key)
+                .chain_update(public_key_der)
+                .finalize(),
+        )
+    }
+
+    /// Runs the session check of a LAN guest. `None` means the guest gets an offline profile.
+    #[cfg(feature = "encryption")]
+    async fn check_lan_session(
+        &self,
+        session_check: Option<&SessionCheck>,
+        requested_username: &str,
+        secret_key: [u8; 16],
+    ) -> Option<GameProfile> {
+        let session_check = session_check?;
+        let server_hash = Self::server_hash(&self.server.key_store.public_key_der, secret_key);
+        let profile = session_check(requested_username.to_owned(), server_hash).await;
+        if profile.is_none() {
+            log::warn!("Could not verify {requested_username}, using an offline profile");
+        }
+        profile
+    }
+
     /// Verifies an online-mode login with the session server, kicking the client on failure.
     #[cfg(feature = "mojang-auth")]
     async fn authenticate_online(
@@ -220,12 +289,7 @@ impl JavaTcpClient {
         requested_username: &str,
         secret_key: [u8; 16],
     ) -> Option<GameProfile> {
-        let server_hash = &Sha1::new()
-            .chain_update(secret_key)
-            .chain_update(&self.server.key_store.public_key_der)
-            .finalize();
-
-        let server_hash = signed_bytes_be_to_hex(server_hash);
+        let server_hash = Self::server_hash(&self.server.key_store.public_key_der, secret_key);
 
         match mojang_authenticate(
             requested_username,

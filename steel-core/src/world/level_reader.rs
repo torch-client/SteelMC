@@ -88,6 +88,11 @@ pub trait LevelReader {
     /// Returns the dimension's sea level.
     fn sea_level(&self) -> i32;
 
+    /// Returns the live world, or `None` for a reader that does not hold final light.
+    fn live_world(&self) -> Option<&World> {
+        None
+    }
+
     /// Returns the exclusive maximum build height.
     fn max_y_exclusive(&self) -> i32 {
         self.min_y() + self.height()

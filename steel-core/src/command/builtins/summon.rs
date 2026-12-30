@@ -16,7 +16,10 @@ use super::super::{
     registration::CommandRegistration,
 };
 use crate::{
-    entity::{AddEntityError, ENTITIES, EntitySpawnReason, SharedEntity},
+    entity::{
+        AddEntityError, ENTITIES, EntitySpawnReason, SharedEntity, add_spawned_entity,
+        finalize_mob_spawn,
+    },
     world::World,
 };
 
@@ -74,12 +77,10 @@ pub(super) fn create_entity(
         return Err(command_failed(&translations::COMMANDS_SUMMON_FAILED));
     };
 
-    if let Some(mob) = entity.as_mob() {
-        let difficulty = world.get_current_difficulty_at(entity.block_position());
-        let _ = mob.finalize_spawn(world, difficulty, EntitySpawnReason::Command, None);
-    }
+    let difficulty = world.get_current_difficulty_at(entity.block_position());
+    finalize_mob_spawn(&entity, world, difficulty, EntitySpawnReason::Command, None);
 
-    match world.try_add_entity(Arc::clone(&entity)) {
+    match add_spawned_entity(world, Arc::clone(&entity)) {
         Ok(()) => Ok(entity),
         Err(AddEntityError::DuplicateUuid { .. }) => {
             Err(command_failed(&translations::COMMANDS_SUMMON_FAILED_UUID))

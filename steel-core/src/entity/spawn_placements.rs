@@ -8,7 +8,8 @@ use steel_registry::fluid::FluidStateExt as _;
 use steel_registry::{vanilla_block_tags::BlockTag, vanilla_entities};
 use steel_utils::{BlockPos, types::Difficulty};
 
-use crate::behavior::BLOCK_BEHAVIORS;
+use crate::behavior::{BLOCK_BEHAVIORS, BlockStateBehaviorExt as _};
+use crate::entity::ai::path::PathComputationType;
 use crate::entity::dismount_helper::is_block_dangerous;
 use crate::entity::{ENTITIES, EntitySpawnReason};
 use crate::world::{LevelReader, SignalQueryContext, World};
@@ -116,6 +117,24 @@ impl SpawnPlacements {
                     && is_valid_empty_spawn_block(entity_type, level, pos)
                     && is_valid_empty_spawn_block(entity_type, level, pos.above())
             }
+        }
+    }
+
+    /// Moves a surface position to where the entity type's placement expects it.
+    pub(crate) fn adjust_spawn_position(
+        entity_type: EntityTypeRef,
+        level: &dyn LevelReader,
+        pos: BlockPos,
+    ) -> BlockPos {
+        let below = pos.below();
+        if SpawnPlacementType::of(entity_type) == SpawnPlacementType::OnGround
+            && level
+                .get_block_state(below)
+                .is_pathfindable(PathComputationType::Land)
+        {
+            below
+        } else {
+            pos
         }
     }
 }

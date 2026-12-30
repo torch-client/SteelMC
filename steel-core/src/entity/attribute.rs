@@ -157,6 +157,15 @@ impl AttributeInstance {
         self.modifiers.iter().any(|modifier| modifier.id == *id)
     }
 
+    /// Returns the amount of the modifier with this id.
+    #[must_use]
+    pub fn modifier_amount(&self, id: &Identifier) -> Option<f64> {
+        self.modifiers
+            .iter()
+            .find(|modifier| modifier.id == *id)
+            .map(|modifier| modifier.amount)
+    }
+
     /// Adds or replaces a modifier. Returns `true` if the value actually changed.
     #[expect(
         clippy::float_cmp,
